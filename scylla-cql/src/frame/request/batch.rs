@@ -1,5 +1,6 @@
 //! CQL protocol-level representation of a `BATCH` request.
 
+use crate::frame::ProtocolVersion;
 use bytes::BufMut;
 use std::{borrow::Cow, convert::TryInto};
 
@@ -131,7 +132,11 @@ where
     Statement: Clone,
     Values: RawBatchValues,
 {
-    fn do_serialize(&self, buf: &mut Vec<u8>) -> Result<(), BatchSerializationError> {
+    fn do_serialize(
+        &self,
+        version: ProtocolVersion,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), BatchSerializationError> {
         // Serializing type of batch
         buf.put_u8(self.batch_type as u8);
 
@@ -217,7 +222,7 @@ where
             flags |= FLAG_WITH_DEFAULT_TIMESTAMP;
         }
 
-        buf.put_u8(flags);
+        super::write_request_flags(flags, version, buf);
 
         if let Some(serial_consistency) = self.serial_consistency {
             types::write_serial_consistency(serial_consistency, buf);
@@ -246,13 +251,25 @@ where
     const OPCODE: RequestOpcode = RequestOpcode::Batch;
 
     fn serialize(&self, buf: &mut Vec<u8>) -> Result<(), CqlRequestSerializationError> {
-        self.do_serialize(buf)?;
+        self.serialize_for_version(ProtocolVersion::V4, buf)
+    }
+
+    fn serialized_size_hint(&self) -> (usize, Option<usize>) {
+        self.serialized_size_hint_for_version(ProtocolVersion::V4)
+    }
+
+    fn serialize_for_version(
+        &self,
+        version: ProtocolVersion,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), CqlRequestSerializationError> {
+        self.do_serialize(version, buf)?;
         Ok(())
     }
 
     // The values are serialized straight into the request, so their size is
     // not known up front: everything else is the lower bound.
-    fn serialized_size_hint(&self) -> (usize, Option<usize>) {
+    fn serialized_size_hint_for_version(&self, version: ProtocolVersion) -> (usize, Option<usize>) {
         let statements_size: usize = self
             .statements
             .iter()
@@ -274,7 +291,7 @@ where
             + size_of::<u16>()
             + statements_size
             + size_of::<u16>()
-            + size_of::<u8>()
+            + super::request_flags_size(version)
             + serial_consistency_size
             + timestamp_size;
         (min_size, None)
@@ -325,6 +342,7 @@ impl<'b> DeserializableRequest for Batch<'b, BatchStatement<'b>, Vec<SerializedV
         buf: &mut &[u8],
         features: &ProtocolFeatures,
     ) -> Result<Self, RequestDeserializationError> {
+        super::ensure_v4(features)?;
         let batch_type = types::read_byte(buf)?.try_into()?;
 
         let statements_count: usize = types::read_short(buf)?.into();

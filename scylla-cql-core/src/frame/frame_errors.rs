@@ -241,7 +241,7 @@ pub enum FrameHeaderParseError {
     FrameFromServer,
 
     /// Received a frame with unsupported version.
-    #[error("Received a frame from version {0}, but only 4 is supported")]
+    #[error("Received a frame from version {0}, but only 4 and 5 are supported")]
     VersionNotSupported(u8),
 
     /// Received unknown response opcode.
@@ -255,6 +255,34 @@ pub enum FrameHeaderParseError {
     /// Connection was closed before whole frame was read.
     #[error("Connection was closed before body was read: missing {0} out of {1}")]
     ConnectionClosed(usize, usize),
+
+    /// A protocol v5 segment's header failed its CRC24 check.
+    #[error("Segment header checksum mismatch: received {received:#08x}, computed {computed:#08x}")]
+    SegmentHeaderChecksumMismatch {
+        /// The checksum in the header.
+        received: u32,
+        /// The checksum of the header's contents.
+        computed: u32,
+    },
+
+    /// A protocol v5 segment's payload failed its CRC32 check.
+    #[error(
+        "Segment payload checksum mismatch: received {received:#010x}, computed {computed:#010x}"
+    )]
+    SegmentPayloadChecksumMismatch {
+        /// The checksum in the trailer.
+        received: u32,
+        /// The checksum of the payload.
+        computed: u32,
+    },
+
+    /// A protocol v5 segment's payload failed to decompress.
+    #[error("Failed to decompress a segment payload: {0}")]
+    SegmentDecompressError(String),
+
+    /// A protocol v5 segment's payload doesn't hold whole messages as its header says.
+    #[error("Malformed segment payload: {0}")]
+    MalformedSegment(&'static str),
 }
 
 /// An error that occurred during CQL request serialization.

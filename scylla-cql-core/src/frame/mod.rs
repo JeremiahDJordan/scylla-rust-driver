@@ -40,6 +40,45 @@ pub enum Authenticator {
     ScyllaTransitionalAuthenticator,
 }
 
+/// A version of the CQL native protocol.
+#[derive(Copy, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[non_exhaustive]
+pub enum ProtocolVersion {
+    /// Protocol v4.
+    #[default]
+    V4,
+    /// Protocol v5: messages are framed in checksummed segments after the
+    /// handshake, and several messages gained fields (see the specification at
+    /// <https://github.com/apache/cassandra/blob/trunk/doc/native_protocol_v5.spec>).
+    /// Apache Cassandra supports it since 4.0; ScyllaDB doesn't.
+    V5,
+}
+
+impl ProtocolVersion {
+    /// The version number, as sent in the first byte of each message header.
+    pub fn as_u8(self) -> u8 {
+        match self {
+            ProtocolVersion::V4 => 4,
+            ProtocolVersion::V5 => 5,
+        }
+    }
+
+    /// The version with the given number, if supported.
+    pub fn from_u8(version: u8) -> Option<Self> {
+        match version {
+            4 => Some(ProtocolVersion::V4),
+            5 => Some(ProtocolVersion::V5),
+            _ => None,
+        }
+    }
+}
+
+impl Display for ProtocolVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "v{}", self.as_u8())
+    }
+}
+
 /// The wire protocol compression algorithm.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Compression {

@@ -12,6 +12,7 @@ pub use scylla_cql_core::frame::frame_errors;
 pub use scylla_cql_core::frame::protocol_features;
 pub mod request;
 pub mod response;
+pub mod segment;
 pub mod server_event_type;
 pub mod types;
 
@@ -50,7 +51,7 @@ pub mod flag {
 
 // Re-export stable public types from scylla-cql-core.
 pub use scylla_cql_core::frame::{
-    Authenticator, Compression, CompressionFromStrError, TryFromPrimitiveError,
+    Authenticator, Compression, CompressionFromStrError, ProtocolVersion, TryFromPrimitiveError,
 };
 
 /// A serialized CQL request frame, nearly ready to be sent over the wire.
@@ -73,6 +74,18 @@ impl SerializedRequest {
         compression: Option<Compression>,
         tracing: bool,
     ) -> Result<SerializedRequest, CqlRequestSerializationError> {
+        Self::make_for_version(req, ProtocolVersion::V4, compression, tracing)
+    }
+
+    /// Like [`make`](Self::make), for the given protocol version. v5 compresses
+    /// segments rather than messages, so `compression` applies to v4 only.
+    pub fn make_for_version<R: SerializableRequest>(
+        req: &R,
+        version: ProtocolVersion,
+        compression: Option<Compression>,
+        tracing: bool,
+    ) -> Result<SerializedRequest, CqlRequestSerializationError> {
+        let compression = compression.filter(|_| version == ProtocolVersion::V4);
         let mut flags = 0;
         let mut data;
 
@@ -80,7 +93,7 @@ impl SerializedRequest {
             flags |= flag::COMPRESSION;
             data = COMPRESSION_SCRATCH.with_borrow_mut(|scratch| {
                 scratch.body.clear();
-                let result = req.serialize(&mut scratch.body).and_then(|()| {
+                let result = req.serialize_for_version(version, &mut scratch.body).and_then(|()| {
                     let body = &scratch.body;
                     match compression {
                         Compression::Lz4 => {
@@ -106,10 +119,10 @@ impl SerializedRequest {
                 result
             })?;
         } else {
-            let (min_body_size, max_body_size) = req.serialized_size_hint();
+            let (min_body_size, max_body_size) = req.serialized_size_hint_for_version(version);
             data = Vec::with_capacity(HEADER_SIZE + min_body_size);
             data.resize(HEADER_SIZE, 0);
-            req.serialize(&mut data)?;
+            req.serialize_for_version(version, &mut data)?;
             let body_size = data.len() - HEADER_SIZE;
             debug_assert!(
                 min_body_size <= body_size && max_body_size.is_none_or(|max| body_size <= max),
@@ -121,7 +134,7 @@ impl SerializedRequest {
             flags |= flag::TRACING;
         }
 
-        data[0] = 4; // We only support version 4 for now
+        data[0] = version.as_u8();
         data[1] = flags;
         // Leave space for the stream number
         data[4] = R::OPCODE as u8;
@@ -148,7 +161,7 @@ impl SerializedRequest {
 /// Parts of the frame header which are not determined by the request/response type.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct FrameParams {
-    /// The version of the frame protocol. Currently, only version 4 is supported.
+    /// The version of the frame protocol: 4 or 5.
     /// The most significant bit (0x80) is treated specially:
     /// it indicates whether the frame is from the client or server.
     pub version: u8,
@@ -182,28 +195,7 @@ pub async fn read_response_frame(
         .await
         .map_err(FrameHeaderParseError::HeaderIoError)?;
 
-    let [version, flags, stream_hi, stream_lo, opcode, length @ ..] = raw_header;
-
-    // TODO: Validate version
-    if version & 0x80 != 0x80 {
-        return Err(FrameHeaderParseError::FrameFromClient);
-    }
-    if version & 0x7F != 0x04 {
-        return Err(FrameHeaderParseError::VersionNotSupported(version & 0x7f));
-    }
-
-    let stream = i16::from_be_bytes([stream_hi, stream_lo]);
-
-    let frame_params = FrameParams {
-        version,
-        flags,
-        stream,
-    };
-
-    let opcode = ResponseOpcode::try_from(opcode)?;
-
-    // TODO: Guard from frames that are too large
-    let length = u32::from_be_bytes(length) as usize;
+    let (frame_params, opcode, length) = parse_envelope_header(raw_header)?;
 
     // Every successful write gets a RESULT Void response, so serving its body
     // from a static buffer saves an allocation per write.
@@ -222,6 +214,30 @@ pub async fn read_response_frame(
     };
 
     Ok((frame_params, opcode, body))
+}
+
+/// Parses and validates a response envelope's header; returns its parameters,
+/// opcode and body length.
+pub(crate) fn parse_envelope_header(
+    raw_header: [u8; HEADER_SIZE],
+) -> Result<(FrameParams, ResponseOpcode, usize), FrameHeaderParseError> {
+    let [version, flags, stream_hi, stream_lo, opcode, length @ ..] = raw_header;
+
+    if version & 0x80 != 0x80 {
+        return Err(FrameHeaderParseError::FrameFromClient);
+    }
+    if ProtocolVersion::from_u8(version & 0x7F).is_none() {
+        return Err(FrameHeaderParseError::VersionNotSupported(version & 0x7f));
+    }
+
+    let frame_params = FrameParams {
+        version,
+        flags,
+        stream: i16::from_be_bytes([stream_hi, stream_lo]),
+    };
+    let opcode = ResponseOpcode::try_from(opcode)?;
+    let length = u32::from_be_bytes(length) as usize;
+    Ok((frame_params, opcode, length))
 }
 
 /// Body of a RESULT response of kind Void.
@@ -450,6 +466,22 @@ mod test {
         assert_eq!(
             decompress(&data[HEADER_SIZE..], Compression::Lz4).unwrap(),
             body
+        );
+    }
+
+    #[test]
+    fn test_v5_messages_are_not_compressed() {
+        let query = request::Query {
+            contents: "a".repeat(1000).into(),
+            parameters: Default::default(),
+        };
+        let make = |compression| {
+            SerializedRequest::make_for_version(&query, ProtocolVersion::V5, compression, false)
+                .unwrap()
+        };
+        assert_eq!(
+            make(Some(Compression::Lz4)).get_data(),
+            make(None).get_data()
         );
     }
 

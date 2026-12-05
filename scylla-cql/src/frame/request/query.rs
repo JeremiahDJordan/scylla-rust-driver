@@ -14,6 +14,7 @@ use crate::{
 
 use super::{DeserializableRequest, RequestDeserializationError};
 
+use crate::frame::ProtocolVersion;
 use crate::frame::frame_errors::{QueryParametersSerializationError, QuerySerializationError};
 
 // Query flags
@@ -47,17 +48,29 @@ impl SerializableRequest for Query<'_> {
     const OPCODE: RequestOpcode = RequestOpcode::Query;
 
     fn serialize(&self, buf: &mut Vec<u8>) -> Result<(), CqlRequestSerializationError> {
+        self.serialize_for_version(ProtocolVersion::V4, buf)
+    }
+
+    fn serialized_size_hint(&self) -> (usize, Option<usize>) {
+        self.serialized_size_hint_for_version(ProtocolVersion::V4)
+    }
+
+    fn serialize_for_version(
+        &self,
+        version: ProtocolVersion,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), CqlRequestSerializationError> {
         types::write_long_string(&self.contents, buf)
             .map_err(QuerySerializationError::StatementStringSerialization)?;
         self.parameters
-            .serialize(buf)
+            .serialize_for_version(version, buf)
             .map_err(QuerySerializationError::QueryParametersSerialization)?;
         Ok(())
     }
 
-    fn serialized_size_hint(&self) -> (usize, Option<usize>) {
+    fn serialized_size_hint_for_version(&self, version: ProtocolVersion) -> (usize, Option<usize>) {
         let long_string = size_of::<i32>() + self.contents.len();
-        let params = self.parameters.serialized_size();
+        let params = self.parameters.serialized_size(version);
         let size = long_string + params;
         (size, Some(size))
     }
@@ -66,8 +79,9 @@ impl SerializableRequest for Query<'_> {
 impl DeserializableRequest for Query<'_> {
     fn deserialize(
         buf: &mut &[u8],
-        _features: &ProtocolFeatures,
+        features: &ProtocolFeatures,
     ) -> Result<Self, RequestDeserializationError> {
+        super::ensure_v4(features)?;
         let contents = Cow::Owned(types::read_long_string(buf)?.to_owned());
         let parameters = QueryParameters::deserialize(buf)?;
 
@@ -126,9 +140,19 @@ impl Default for QueryParameters<'_> {
 }
 
 impl QueryParameters<'_> {
-    /// Serializes the parameters into the provided buffer.
+    /// Serializes the parameters into the provided buffer, as in protocol v4.
     pub fn serialize(
         &self,
+        buf: &mut impl BufMut,
+    ) -> Result<(), QueryParametersSerializationError> {
+        self.serialize_for_version(ProtocolVersion::V4, buf)
+    }
+
+    /// Serializes the parameters into the provided buffer, for the given
+    /// protocol version.
+    pub fn serialize_for_version(
+        &self,
+        version: ProtocolVersion,
         buf: &mut impl BufMut,
     ) -> Result<(), QueryParametersSerializationError> {
         types::write_consistency(self.consistency, buf);
@@ -160,7 +184,7 @@ impl QueryParameters<'_> {
             flags |= FLAG_WITH_DEFAULT_TIMESTAMP;
         }
 
-        buf.put_u8(flags);
+        super::write_request_flags(flags, version, buf);
 
         if !self.values.is_empty() {
             self.values.write_to_request(buf);
@@ -185,10 +209,10 @@ impl QueryParameters<'_> {
         Ok(())
     }
 
-    /// Returns the number of bytes [`Self::serialize`] writes.
-    pub(crate) fn serialized_size(&self) -> usize {
+    /// Returns the number of bytes [`Self::serialize_for_version`] writes.
+    pub(crate) fn serialized_size(&self, version: ProtocolVersion) -> usize {
         // Consistency and flags.
-        let mut size = size_of::<u16>() + size_of::<u8>();
+        let mut size = size_of::<u16>() + super::request_flags_size(version);
         if !self.values.is_empty() {
             // Value count, then the values.
             size += size_of::<u16>() + self.values.buffer_size();

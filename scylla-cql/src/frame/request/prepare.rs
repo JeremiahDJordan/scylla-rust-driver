@@ -1,5 +1,6 @@
 //! CQL protocol-level representation of a `PREPARE` request.
 
+use crate::frame::ProtocolVersion;
 use crate::frame::frame_errors::CqlRequestSerializationError;
 
 use crate::{
@@ -20,8 +21,20 @@ impl SerializableRequest for Prepare<'_> {
     const OPCODE: RequestOpcode = RequestOpcode::Prepare;
 
     fn serialize(&self, buf: &mut Vec<u8>) -> Result<(), CqlRequestSerializationError> {
+        self.serialize_for_version(ProtocolVersion::V4, buf)
+    }
+
+    fn serialize_for_version(
+        &self,
+        version: ProtocolVersion,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), CqlRequestSerializationError> {
         types::write_long_string(self.query, buf)
             .map_err(PrepareSerializationError::StatementStringSerialization)?;
+        // v5 added [int] flags, of which only "with keyspace" is defined.
+        if version >= ProtocolVersion::V5 {
+            types::write_int(0, buf);
+        }
         Ok(())
     }
 }

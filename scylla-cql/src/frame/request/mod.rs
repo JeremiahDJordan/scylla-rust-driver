@@ -12,6 +12,7 @@ pub mod startup;
 use batch::BatchTypeParseError;
 use thiserror::Error;
 
+use crate::frame::ProtocolVersion;
 use crate::frame::protocol_features::ProtocolFeatures;
 use crate::frame::request::execute::Execute;
 use crate::frame::types::Consistency;
@@ -93,6 +94,25 @@ pub trait SerializableRequest {
         (0, None)
     }
 
+    /// Serializes the request for the given protocol version. Requests whose
+    /// body differs between versions override it; others are the same in
+    /// every version.
+    fn serialize_for_version(
+        &self,
+        version: ProtocolVersion,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), CqlRequestSerializationError> {
+        let _ = version;
+        self.serialize(buf)
+    }
+
+    /// Like [`serialized_size_hint`](Self::serialized_size_hint), for
+    /// [`serialize_for_version`](Self::serialize_for_version).
+    fn serialized_size_hint_for_version(&self, version: ProtocolVersion) -> (usize, Option<usize>) {
+        let _ = version;
+        self.serialized_size_hint()
+    }
+
     /// Serializes the request into a heap-allocated `Bytes` object.
     fn to_bytes(&self) -> Result<Bytes, CqlRequestSerializationError> {
         let mut v = Vec::with_capacity(self.serialized_size_hint().0);
@@ -139,6 +159,18 @@ pub enum RequestDeserializationError {
     UnexpectedBatchStatementKind(u8),
     #[error("Deserialization of {0:?} requests is not supported")]
     UnsupportedOpcode(RequestOpcode),
+    #[error("Deserialization of protocol {0} requests is not supported")]
+    UnsupportedProtocolVersion(ProtocolVersion),
+}
+
+/// Requests are deserialized only in their protocol v4 form.
+fn ensure_v4(features: &ProtocolFeatures) -> Result<(), RequestDeserializationError> {
+    match features.protocol_version {
+        ProtocolVersion::V4 => Ok(()),
+        version => Err(RequestDeserializationError::UnsupportedProtocolVersion(
+            version,
+        )),
+    }
 }
 
 /// A CQL request that can be sent to the server.
@@ -188,6 +220,23 @@ impl Request<'_> {
             #[expect(unreachable_patterns)] // until other opcodes are supported
             _ => None,
         }
+    }
+}
+
+/// Writes the flags of QUERY, EXECUTE, BATCH and PREPARE: a [byte] in v4 and an
+/// [int] in v5.
+fn write_request_flags(flags: u8, version: ProtocolVersion, buf: &mut impl bytes::BufMut) {
+    match version {
+        ProtocolVersion::V4 => buf.put_u8(flags),
+        _ => buf.put_u32(flags.into()),
+    }
+}
+
+/// The size [`write_request_flags`] writes.
+fn request_flags_size(version: ProtocolVersion) -> usize {
+    match version {
+        ProtocolVersion::V4 => size_of::<u8>(),
+        _ => size_of::<u32>(),
     }
 }
 
@@ -493,5 +542,69 @@ mod tests {
                 RequestOpcode::Options
             ))
         );
+    }
+
+    #[test]
+    fn v5_request_bodies() {
+        use crate::frame::ProtocolVersion::V5;
+        use crate::frame::request::prepare::Prepare;
+
+        let parameters = QueryParameters {
+            consistency: Consistency::One,
+            page_size: Some(100),
+            ..Default::default()
+        };
+        // Consistency, [int] flags (page size), page size.
+        let parameter_bytes = [0, 1, 0, 0, 0, 4, 0, 0, 0, 100];
+
+        let query = Query {
+            contents: Cow::Borrowed("q"),
+            parameters: parameters.clone(),
+        };
+        let mut buf = Vec::new();
+        query.serialize_for_version(V5, &mut buf).unwrap();
+        assert_eq!(buf, [&[0, 0, 0, 1, b'q'][..], &parameter_bytes].concat());
+        assert_eq!(
+            query.serialized_size_hint_for_version(V5),
+            (buf.len(), Some(buf.len()))
+        );
+
+        // A missing result metadata id is sent empty: v5 requires the field.
+        let execute = Execute {
+            id: (&b"i"[..]).into(),
+            result_metadata_id: None,
+            parameters,
+            tablet_version_block: None,
+        };
+        let mut buf = Vec::new();
+        execute.serialize_for_version(V5, &mut buf).unwrap();
+        assert_eq!(buf, [&[0, 1, b'i', 0, 0][..], &parameter_bytes].concat());
+        assert_eq!(
+            execute.serialized_size_hint_for_version(V5),
+            (buf.len(), Some(buf.len()))
+        );
+
+        let mut buf = Vec::new();
+        Prepare { query: "q" }
+            .serialize_for_version(V5, &mut buf)
+            .unwrap();
+        assert_eq!(buf, [0, 0, 0, 1, b'q', 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn v5_requests_are_not_decoded() {
+        let mut features = ProtocolFeatures::default();
+        features.protocol_version = crate::frame::ProtocolVersion::V5;
+        for opcode in [
+            RequestOpcode::Query,
+            RequestOpcode::Execute,
+            RequestOpcode::Batch,
+        ] {
+            let result = Request::deserialize(&mut &[0u8; 64][..], opcode, &features);
+            assert!(matches!(
+                result,
+                Err(RequestDeserializationError::UnsupportedProtocolVersion(_))
+            ));
+        }
     }
 }

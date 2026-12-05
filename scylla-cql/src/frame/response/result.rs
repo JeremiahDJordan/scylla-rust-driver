@@ -324,6 +324,13 @@ impl DeserializedMetadataAndRawRows {
         self.metadata.inner()
     }
 
+    /// Whether the metadata is the cached metadata the request was sent with,
+    /// because the server sent none, rather than metadata from the response.
+    #[inline]
+    pub fn metadata_is_cached(&self) -> bool {
+        matches!(self.metadata, ResultMetadataHolder::SharedCached(_))
+    }
+
     /// Returns the number of rows that the RESULT:Rows contain.
     #[inline]
     pub fn rows_count(&self) -> usize {
@@ -624,7 +631,7 @@ impl ResultMetadataHeader {
         let global_tables_spec = flags & 0x0001 != 0;
         let has_more_pages = flags & 0x0002 != 0;
         let no_metadata = flags & 0x0004 != 0;
-        let metadata_changed = features.scylla_metadata_id_supported && (flags & 0x0008 != 0);
+        let metadata_changed = features.result_metadata_id_in_use() && (flags & 0x0008 != 0);
 
         let metadata_presence = match (no_metadata, metadata_changed) {
             (true, true) => {
@@ -884,7 +891,7 @@ fn deser_prepared(
         .to_owned()
         .into();
     let result_metadata_id = features
-        .scylla_metadata_id_supported
+        .result_metadata_id_in_use()
         .then(|| {
             let id = types::read_short_bytes(buf)
                 .map_err(PreparedParseError::ResultMetadataIdParseError)?;
@@ -1084,6 +1091,13 @@ mod test_utils {
                 col_count,
                 col_specs: col_specs.into_boxed_slice(),
             }
+        }
+
+        #[inline]
+        #[doc(hidden)]
+        pub fn with_id_for_test(mut self, id: &'static [u8]) -> Self {
+            self.id = Some(cow_bytes::CowBytes::Borrowed(id));
+            self
         }
 
         /// Serializes the metadata in the CQL wire format.

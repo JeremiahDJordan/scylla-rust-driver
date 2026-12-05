@@ -1,5 +1,6 @@
 //! CQL protocol-level representation of a `EXECUTE` request.
 
+use crate::frame::ProtocolVersion;
 use crate::frame::frame_errors::CqlRequestSerializationError;
 use crate::frame::protocol_features::ProtocolFeatures;
 use crate::frame::response::result::cow_bytes::CowBytes;
@@ -38,19 +39,34 @@ impl SerializableRequest for Execute<'_> {
     const OPCODE: RequestOpcode = RequestOpcode::Execute;
 
     fn serialize(&self, buf: &mut Vec<u8>) -> Result<(), CqlRequestSerializationError> {
+        self.serialize_for_version(ProtocolVersion::V4, buf)
+    }
+
+    fn serialized_size_hint(&self) -> (usize, Option<usize>) {
+        self.serialized_size_hint_for_version(ProtocolVersion::V4)
+    }
+
+    fn serialize_for_version(
+        &self,
+        version: ProtocolVersion,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), CqlRequestSerializationError> {
         // Serializing statement id
         types::write_short_bytes(self.id.as_ref(), buf)
             .map_err(ExecuteSerializationError::StatementIdSerialization)?;
 
-        // Serializing result metadata id
-        if let Some(id) = self.result_metadata_id.as_ref() {
-            types::write_short_bytes(id.as_ref(), buf)
-                .map_err(ExecuteSerializationError::ResultMetadataIdSerialization)?;
+        // Serializing result metadata id, which v5 always has.
+        match self.result_metadata_id.as_ref() {
+            Some(id) => types::write_short_bytes(id.as_ref(), buf)
+                .map_err(ExecuteSerializationError::ResultMetadataIdSerialization)?,
+            None if version >= ProtocolVersion::V5 => types::write_short_bytes(&[], buf)
+                .map_err(ExecuteSerializationError::ResultMetadataIdSerialization)?,
+            None => {}
         }
 
         // Serializing params
         self.parameters
-            .serialize(buf)
+            .serialize_for_version(version, buf)
             .map_err(ExecuteSerializationError::QueryParametersSerialization)?;
 
         // Serializing the trailing TABLETS_ROUTING_V2 tablet-version block. On a V2
@@ -62,17 +78,18 @@ impl SerializableRequest for Execute<'_> {
         Ok(())
     }
 
-    fn serialized_size_hint(&self) -> (usize, Option<usize>) {
+    fn serialized_size_hint_for_version(&self, version: ProtocolVersion) -> (usize, Option<usize>) {
         // Both ids are [short bytes].
         let id_size = size_of::<u16>() + self.id.as_ref().len();
-        let result_metadata_id_size = self
-            .result_metadata_id
-            .as_ref()
-            .map_or(0, |id| size_of::<u16>() + id.as_ref().len());
+        let result_metadata_id_size = match &self.result_metadata_id {
+            Some(id) => size_of::<u16>() + id.as_ref().len(),
+            None if version >= ProtocolVersion::V5 => size_of::<u16>(),
+            None => 0,
+        };
         let tablet_version_block_size = self.tablet_version_block.map_or(0, |_| size_of::<u8>());
         let size = id_size
             + result_metadata_id_size
-            + self.parameters.serialized_size()
+            + self.parameters.serialized_size(version)
             + tablet_version_block_size;
         (size, Some(size))
     }
@@ -83,8 +100,9 @@ impl DeserializableRequest for Execute<'static> {
         buf: &mut &[u8],
         features: &ProtocolFeatures,
     ) -> Result<Self, RequestDeserializationError> {
+        super::ensure_v4(features)?;
         let id = CowBytes::from(types::read_short_bytes(buf)?).into_owned();
-        let result_metadata_id = if features.scylla_metadata_id_supported {
+        let result_metadata_id = if features.result_metadata_id_in_use() {
             Some(CowBytes::from(types::read_short_bytes(buf)?).into_owned())
         } else {
             None

@@ -3,6 +3,8 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+use super::ProtocolVersion;
+
 const RATE_LIMIT_ERROR_EXTENSION: &str = "SCYLLA_RATE_LIMIT_ERROR";
 /// The extension used to add metadata for LWT optimization.
 /// See [ProtocolFeatures::lwt_optimization_meta_bit_mask] and
@@ -56,6 +58,9 @@ pub struct ProtocolFeatures {
 
     /// Does the server supports sending metadata id (introduced in CQL v5) for CQL v4.
     pub scylla_metadata_id_supported: bool,
+
+    /// The protocol version the connection uses.
+    pub protocol_version: ProtocolVersion,
 }
 
 // TODO: Log information about options which failed to parse
@@ -71,6 +76,7 @@ impl ProtocolFeatures {
             tablets_v1_supported: Self::check_tablets_routing_v1_support(supported),
             tablets_v2_supported: Self::check_tablets_routing_v2_support(supported),
             scylla_metadata_id_supported: Self::check_scylla_metadata_id_support(supported),
+            protocol_version: ProtocolVersion::V4,
         }
     }
 
@@ -129,6 +135,13 @@ impl ProtocolFeatures {
         if self.scylla_metadata_id_supported {
             options.insert(Cow::Borrowed(SCYLLA_USE_METADATA_ID_KEY), Cow::Borrowed(""));
         }
+    }
+
+    /// Whether PREPARED responses and EXECUTE requests carry a result metadata id,
+    /// and ROWS responses can report a new one: always in protocol v5, and in v4
+    /// with ScyllaDB's extension.
+    pub fn result_metadata_id_in_use(&self) -> bool {
+        self.protocol_version >= ProtocolVersion::V5 || self.scylla_metadata_id_supported
     }
 
     /// Checks if the given flags of a PREPARED response contain the LWT optimization mark.

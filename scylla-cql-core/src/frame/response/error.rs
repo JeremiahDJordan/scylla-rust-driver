@@ -3,9 +3,11 @@
 use bytes::Bytes;
 use thiserror::Error;
 
+use crate::frame::ProtocolVersion;
 use crate::frame::frame_errors::{CqlErrorParseError, LowLevelDeserializationError};
 use crate::frame::protocol_features::ProtocolFeatures;
 use crate::frame::types::{self, Consistency};
+use std::net::IpAddr;
 
 /// Represents a CQL protocol-level error that is sent by the database in response to a query
 /// that failed to execute successfully.
@@ -16,6 +18,38 @@ pub struct Error {
 
     /// The reason for the error, typically a human-readable message.
     pub reason: String,
+}
+
+/// Reads `<numfailures>` (v4), or the `<reasonmap>` that v5 has in its place,
+/// of READ_FAILURE and WRITE_FAILURE, returning the number of failed nodes.
+fn read_failures(
+    features: &ProtocolFeatures,
+    buf: &mut &[u8],
+    db_error: &'static str,
+) -> Result<i32, CqlErrorParseError> {
+    let numfailures =
+        types::read_int(buf).map_err(|err| make_error_field_err(db_error, "NUM_FAILURES", err))?;
+    if features.protocol_version >= ProtocolVersion::V5 {
+        for _ in 0..numfailures {
+            read_inetaddr(buf).map_err(|err| make_error_field_err(db_error, "REASON_MAP", err))?;
+            types::read_short(buf)
+                .map_err(|err| make_error_field_err(db_error, "REASON_MAP", err))?;
+        }
+    }
+    Ok(numfailures)
+}
+
+/// Reads an [inetaddr]: a byte with the address length, then the address.
+fn read_inetaddr(buf: &mut &[u8]) -> Result<IpAddr, LowLevelDeserializationError> {
+    match types::read_byte(buf)? {
+        4 => Ok(IpAddr::from(
+            <[u8; 4]>::try_from(types::read_raw_bytes(4, buf)?).unwrap(),
+        )),
+        16 => Ok(IpAddr::from(
+            <[u8; 16]>::try_from(types::read_raw_bytes(16, buf)?).unwrap(),
+        )),
+        len => Err(LowLevelDeserializationError::InvalidInetLength(len)),
+    }
 }
 
 fn make_error_field_err(
@@ -80,19 +114,24 @@ impl Error {
                     .map_err(|err| make_error_field_err("READ_TIMEOUT", "DATA_PRESENT", err))?
                     != 0,
             },
-            0x1300 => DbError::ReadFailure {
-                consistency: types::read_consistency(buf)
-                    .map_err(|err| make_error_field_err("READ_FAILURE", "CONSISTENCY", err))?,
-                received: types::read_int(buf)
-                    .map_err(|err| make_error_field_err("READ_FAILURE", "RECEIVED", err))?,
-                required: types::read_int(buf)
-                    .map_err(|err| make_error_field_err("READ_FAILURE", "REQUIRED", err))?,
-                numfailures: types::read_int(buf)
-                    .map_err(|err| make_error_field_err("READ_FAILURE", "NUM_FAILURES", err))?,
-                data_present: types::read_byte(buf)
-                    .map_err(|err| make_error_field_err("READ_FAILURE", "DATA_PRESENT", err))?
-                    != 0,
-            },
+            0x1300 => {
+                let consistency = types::read_consistency(buf)
+                    .map_err(|err| make_error_field_err("READ_FAILURE", "CONSISTENCY", err))?;
+                let received = types::read_int(buf)
+                    .map_err(|err| make_error_field_err("READ_FAILURE", "RECEIVED", err))?;
+                let required = types::read_int(buf)
+                    .map_err(|err| make_error_field_err("READ_FAILURE", "REQUIRED", err))?;
+                let numfailures = read_failures(features, buf, "READ_FAILURE")?;
+                DbError::ReadFailure {
+                    consistency,
+                    received,
+                    required,
+                    numfailures,
+                    data_present: types::read_byte(buf)
+                        .map_err(|err| make_error_field_err("READ_FAILURE", "DATA_PRESENT", err))?
+                        != 0,
+                }
+            }
             0x1400 => DbError::FunctionFailure {
                 keyspace: types::read_string(buf)
                     .map_err(|err| make_error_field_err("FUNCTION_FAILURE", "KEYSPACE", err))?
@@ -103,20 +142,26 @@ impl Error {
                 arg_types: types::read_string_list(buf)
                     .map_err(|err| make_error_field_err("FUNCTION_FAILURE", "ARG_TYPES", err))?,
             },
-            0x1500 => DbError::WriteFailure {
-                consistency: types::read_consistency(buf)
-                    .map_err(|err| make_error_field_err("WRITE_FAILURE", "CONSISTENCY", err))?,
-                received: types::read_int(buf)
-                    .map_err(|err| make_error_field_err("WRITE_FAILURE", "RECEIVED", err))?,
-                required: types::read_int(buf)
-                    .map_err(|err| make_error_field_err("WRITE_FAILURE", "REQUIRED", err))?,
-                numfailures: types::read_int(buf)
-                    .map_err(|err| make_error_field_err("WRITE_FAILURE", "NUM_FAILURES", err))?,
-                write_type: WriteType::from(
-                    types::read_string(buf)
-                        .map_err(|err| make_error_field_err("WRITE_FAILURE", "WRITE_TYPE", err))?,
-                ),
-            },
+            0x1500 => {
+                let consistency = types::read_consistency(buf)
+                    .map_err(|err| make_error_field_err("WRITE_FAILURE", "CONSISTENCY", err))?;
+                let received = types::read_int(buf)
+                    .map_err(|err| make_error_field_err("WRITE_FAILURE", "RECEIVED", err))?;
+                let required = types::read_int(buf)
+                    .map_err(|err| make_error_field_err("WRITE_FAILURE", "REQUIRED", err))?;
+                let numfailures = read_failures(features, buf, "WRITE_FAILURE")?;
+                DbError::WriteFailure {
+                    consistency,
+                    received,
+                    required,
+                    numfailures,
+                    write_type: WriteType::from(
+                        types::read_string(buf).map_err(|err| {
+                            make_error_field_err("WRITE_FAILURE", "WRITE_TYPE", err)
+                        })?,
+                    ),
+                }
+            }
             0x2000 => DbError::SyntaxError,
             0x2100 => DbError::Unauthorized,
             0x2200 => DbError::Invalid,
@@ -146,6 +191,17 @@ impl Error {
                     })? != 0,
                 }
             }
+            // v5 reports a CAS write of unknown outcome with its own code, where v4
+            // reports a WRITE_TIMEOUT of write type CAS.
+            0x1700 if features.protocol_version >= ProtocolVersion::V5 => DbError::WriteTimeout {
+                consistency: types::read_consistency(buf)
+                    .map_err(|err| make_error_field_err("CAS_WRITE_UNKNOWN", "CONSISTENCY", err))?,
+                received: types::read_int(buf)
+                    .map_err(|err| make_error_field_err("CAS_WRITE_UNKNOWN", "RECEIVED", err))?,
+                required: types::read_int(buf)
+                    .map_err(|err| make_error_field_err("CAS_WRITE_UNKNOWN", "REQUIRED", err))?,
+                write_type: WriteType::Cas,
+            },
             _ => DbError::Other(code),
         };
 
@@ -488,6 +544,7 @@ impl DbError {
 #[cfg(test)]
 mod tests {
     use super::{DbError, Error, OperationType, WriteType};
+    use crate::frame::ProtocolVersion;
     use crate::frame::protocol_features::ProtocolFeatures;
     use crate::frame::types::Consistency;
     use bytes::Bytes;
@@ -672,6 +729,83 @@ mod tests {
             }
         );
         assert_eq!(error.reason, "message 2");
+    }
+
+    #[test]
+    fn deserialize_v5_failures_with_reason_maps() {
+        let features = ProtocolFeatures {
+            protocol_version: ProtocolVersion::V5,
+            ..Default::default()
+        };
+        let reason_map = |bytes: &mut Vec<u8>| {
+            bytes.extend(2_i32.to_be_bytes());
+            bytes.extend([4, 10, 0, 0, 1]);
+            bytes.extend(0x0001_u16.to_be_bytes());
+            bytes.extend([16]);
+            bytes.extend(std::net::Ipv6Addr::LOCALHOST.octets());
+            bytes.extend(0x0003_u16.to_be_bytes());
+        };
+
+        let mut bytes = make_error_request_bytes(0x1300, "read");
+        bytes.extend(0x0001_i16.to_be_bytes());
+        bytes.extend(1_i32.to_be_bytes());
+        bytes.extend(3_i32.to_be_bytes());
+        reason_map(&mut bytes);
+        bytes.extend([0]);
+        let mut buf = bytes.as_slice();
+        let error = Error::deserialize(&features, &mut buf).unwrap();
+        assert!(buf.is_empty());
+        assert_eq!(
+            error.error,
+            DbError::ReadFailure {
+                consistency: Consistency::One,
+                received: 1,
+                required: 3,
+                numfailures: 2,
+                data_present: false,
+            }
+        );
+
+        let mut bytes = make_error_request_bytes(0x1500, "write");
+        bytes.extend(0x0001_i16.to_be_bytes());
+        bytes.extend(1_i32.to_be_bytes());
+        bytes.extend(3_i32.to_be_bytes());
+        reason_map(&mut bytes);
+        bytes.extend(6_u16.to_be_bytes());
+        bytes.extend(b"SIMPLE");
+        let error = Error::deserialize(&features, &mut bytes.as_slice()).unwrap();
+        assert_eq!(
+            error.error,
+            DbError::WriteFailure {
+                consistency: Consistency::One,
+                received: 1,
+                required: 3,
+                numfailures: 2,
+                write_type: WriteType::Simple,
+            }
+        );
+    }
+
+    #[test]
+    fn deserialize_v5_cas_write_unknown() {
+        let features = ProtocolFeatures {
+            protocol_version: ProtocolVersion::V5,
+            ..Default::default()
+        };
+        let mut bytes = make_error_request_bytes(0x1700, "cas");
+        bytes.extend(0x0006_i16.to_be_bytes());
+        bytes.extend(1_i32.to_be_bytes());
+        bytes.extend(2_i32.to_be_bytes());
+        let error = Error::deserialize(&features, &mut bytes.as_slice()).unwrap();
+        assert_eq!(
+            error.error,
+            DbError::WriteTimeout {
+                consistency: Consistency::LocalQuorum,
+                received: 1,
+                required: 2,
+                write_type: WriteType::Cas,
+            }
+        );
     }
 
     #[test]
