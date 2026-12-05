@@ -38,4 +38,22 @@ pub mod session_builder;
 
 pub use crate::frame::Compression;
 
+/// Which version of the native protocol a session's connections use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProtocolVersionPolicy {
+    /// Protocol v4, supported by ScyllaDB and by Apache Cassandra since 2.2.
+    #[default]
+    V4,
+    /// Protocol v5, supported by Apache Cassandra since 4.0. Connecting to a
+    /// node that doesn't support it fails. v5 has no Snappy compression: with
+    /// Snappy, connections are not compressed.
+    V5,
+    /// v5 where the node supports it, v4 elsewhere: connections try v5 and fall
+    /// back to v4 if the node refuses it, and a node's connection pool keeps
+    /// using v4 once it was refused. v5 has no Snappy compression, so with
+    /// Snappy every connection uses v4.
+    Highest,
+}
+
 pub use crate::network::{PoolSize, WriteCoalescingDelay};

@@ -1,7 +1,9 @@
 //! Defines the [`PreparedStatement`] type, which represents a statement
 //! that has been prepared in advance on the server.
 
-use crate::frame::response::result::{ColumnSpec, PartitionKeyIndex, ResultMetadata, TableSpec};
+use crate::frame::response::result::{
+    ColumnSpec, DeserializedMetadataAndRawRows, PartitionKeyIndex, ResultMetadata, TableSpec,
+};
 use crate::frame::types::RawValue;
 use crate::serialize::SerializationError;
 use crate::serialize::row::{RowSerializationContext, SerializeRow, SerializedValues};
@@ -170,10 +172,11 @@ impl RawPreparedStatement<'_> {
 /// Result metadata is mutable in the driver. CQLv4 provides no reliable way to update it, but CQLv5 does.
 /// When executing a statement in CQLv5 driver sends ID of result metadata. If server detects that ID is stale,
 /// it will send new metadata.
-/// CQLv5 is not currently supported by the driver, but there is a Scylla protocol extension,
-/// supported by the driver, that backports this mechanism to CQLv4.
+/// The driver uses it on CQLv5 connections (see
+/// [`ProtocolVersionPolicy`](crate::client::ProtocolVersionPolicy)), and on CQLv4 connections
+/// to Scylla, through a Scylla protocol extension that backports this mechanism to CQLv4.
 ///
-/// For DB implementations that don't support the extension (Cassandra, older versions of Scylla),
+/// On other CQLv4 connections (Cassandra, older versions of Scylla),
 /// you can use [`PreparedStatement::set_use_cached_result_metadata`] to decide if metadata
 /// should be sent with each response (performance penalty), or if the local metadata should be used.
 /// Rust Driver errs on the safe side here, so the option is disabled by default.
@@ -184,7 +187,7 @@ impl RawPreparedStatement<'_> {
 /// column added to the table will result in incompatible data being returned. Other scenarios include
 /// adding / renaming UDT fields and changing type of a column.
 ///
-/// For DB implementations supporting the extension, [`PreparedStatement::set_use_cached_result_metadata`]
+/// On connections with result metadata ids, [`PreparedStatement::set_use_cached_result_metadata`]
 /// is ignored, and driver will always use cached metadata, because it is safe and more efficient.
 ///
 /// ### CQL v4 protocol limitations
@@ -592,6 +595,33 @@ impl PreparedStatement {
         self.shared.current_result_metadata.store(new_metadata);
     }
 
+    /// Updates the current result metadata from a ROWS response to an EXECUTE
+    /// of this statement, when the server reported new metadata.
+    pub(crate) fn update_result_metadata_from_rows(&self, rows: &DeserializedMetadataAndRawRows) {
+        // Metadata the request was sent with is no news, and may be older than the
+        // current metadata if another execution updated it meanwhile.
+        if rows.metadata_is_cached() {
+            return;
+        }
+        let new_metadata = rows.metadata();
+        // New metadata doesn't have id, so nothing to update.
+        if new_metadata.id().is_none() {
+            return;
+        }
+
+        let current_metadata = self.get_current_result_metadata();
+        let updated_id = new_metadata.id() != current_metadata.id();
+        // If server sent us real ID in PREPARED, but sent us no metadata,
+        // we will send empty id in EXECUTE. This forces server to resend id, and metadata.
+        // In this case id will be the same, but there will be some columns.
+        let same_id_but_non_empty =
+            (!updated_id) && current_metadata.col_count() == 0 && new_metadata.col_count() != 0;
+
+        if updated_id || same_id_but_non_empty {
+            self.update_current_result_metadata(Arc::new(new_metadata.clone().into_owned()));
+        }
+    }
+
     /// Access column specifications of the result set returned after the preparation of this statement
     ///
     /// In 1.4.0, result metadata became mutable to allow us to update it when server
@@ -884,8 +914,14 @@ impl<'ps> PartitionKey<'ps> {
 #[cfg(test)]
 mod tests {
     use crate::frame::response::result::{
-        ColumnSpec, ColumnType, NativeType, PartitionKeyIndex, PreparedMetadata, TableSpec,
+        ColumnSpec, ColumnType, DeserializedMetadataAndRawRows, NativeType, PartitionKeyIndex,
+        PreparedMetadata, ResultMetadata, TableSpec,
     };
+    use crate::statement::{PageSize, StatementConfig};
+    use bytes::Bytes;
+    use std::sync::Arc;
+
+    use super::PreparedStatement;
     use crate::serialize::row::SerializedValues;
 
     use crate::statement::prepared::PartitionKey;
@@ -996,5 +1032,36 @@ mod tests {
         // Verify that Debug output contains expected structure and column name
         assert!(debug_output.contains("ColumnSpecsGuard"));
         assert!(debug_output.contains("test_column_name"));
+    }
+
+    /// A response to an execution sent before another one updated the result
+    /// metadata carries the older metadata it was sent with.
+    #[test]
+    fn cached_result_metadata_does_not_replace_newer_metadata() {
+        let col = |name: &str| {
+            ColumnSpec::owned(
+                name.to_owned(),
+                ColumnType::Native(NativeType::Int),
+                TableSpec::owned("ks".to_owned(), "t".to_owned()),
+            )
+        };
+        let old = ResultMetadata::new_for_test(1, vec![col("a")]).with_id_for_test(b"old");
+        let new =
+            ResultMetadata::new_for_test(2, vec![col("a"), col("b")]).with_id_for_test(b"new");
+        let prepared = PreparedStatement::new(
+            Bytes::new(),
+            false,
+            make_meta([], []),
+            Arc::new(new),
+            String::new(),
+            PageSize::default(),
+            StatementConfig::default(),
+        );
+        let rows = DeserializedMetadataAndRawRows::new_for_test(old, 0, Bytes::new());
+        prepared.update_result_metadata_from_rows(&rows);
+        assert_eq!(
+            prepared.get_current_result_metadata().id(),
+            Some(&b"new"[..])
+        );
     }
 }

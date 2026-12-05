@@ -93,26 +93,28 @@ impl SerializedRequest {
             flags |= flag::COMPRESSION;
             data = COMPRESSION_SCRATCH.with_borrow_mut(|scratch| {
                 scratch.body.clear();
-                let result = req.serialize_for_version(version, &mut scratch.body).and_then(|()| {
-                    let body = &scratch.body;
-                    match compression {
-                        Compression::Lz4 => {
-                            let mut data = Vec::with_capacity(
-                                HEADER_SIZE
-                                    + size_of::<u32>()
-                                    + lz4_flex::block::get_maximum_output_size(body.len()),
-                            );
-                            data.resize(HEADER_SIZE, 0);
-                            lz4_compress_append(body, &mut scratch.lz4_table, &mut data);
-                            Ok(data)
+                let result = req
+                    .serialize_for_version(version, &mut scratch.body)
+                    .and_then(|()| {
+                        let body = &scratch.body;
+                        match compression {
+                            Compression::Lz4 => {
+                                let mut data = Vec::with_capacity(
+                                    HEADER_SIZE
+                                        + size_of::<u32>()
+                                        + lz4_flex::block::get_maximum_output_size(body.len()),
+                                );
+                                data.resize(HEADER_SIZE, 0);
+                                lz4_compress_append(body, &mut scratch.lz4_table, &mut data);
+                                Ok(data)
+                            }
+                            Compression::Snappy => {
+                                let mut data = vec![0; HEADER_SIZE];
+                                compress_append(body, compression, &mut data)?;
+                                Ok(data)
+                            }
                         }
-                        Compression::Snappy => {
-                            let mut data = vec![0; HEADER_SIZE];
-                            compress_append(body, compression, &mut data)?;
-                            Ok(data)
-                        }
-                    }
-                });
+                    });
                 // Don't keep the memory of an unusually large request.
                 scratch.body.clear();
                 scratch.body.shrink_to(SCRATCH_KEPT_CAPACITY);

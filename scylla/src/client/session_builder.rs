@@ -4,6 +4,7 @@ use super::execution_profile::ExecutionProfileHandle;
 use super::session::{Session, SessionConfig};
 use super::{Compression, PoolSize, SelfIdentity, WriteCoalescingDelay};
 use crate::authentication::{AuthenticatorProvider, PlainTextAuthenticator};
+use crate::client::ProtocolVersionPolicy;
 use crate::client::session::TlsContext;
 use crate::cluster::metadata::PeriodicFetchMode;
 use crate::errors::NewSessionError;
@@ -545,6 +546,28 @@ impl<K: SessionBuilderKind> GenericSessionBuilder<K> {
     /// ```
     pub fn compression(mut self, compression: Option<Compression>) -> Self {
         self.config.compression = compression;
+        self
+    }
+
+    /// Set which version of the native protocol connections use.
+    /// The default is [`ProtocolVersionPolicy::V4`].
+    ///
+    /// # Example
+    /// ```
+    /// # use scylla::client::session::Session;
+    /// # use scylla::client::session_builder::SessionBuilder;
+    /// # use scylla::client::ProtocolVersionPolicy;
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let session: Session = SessionBuilder::new()
+    ///     .known_node("127.0.0.1:9042")
+    ///     .protocol_version(ProtocolVersionPolicy::Highest)
+    ///     .build()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn protocol_version(mut self, policy: ProtocolVersionPolicy) -> Self {
+        self.config.protocol_version = policy;
         self
     }
 

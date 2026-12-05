@@ -625,6 +625,18 @@ impl ConnectionError {
 
         false
     }
+
+    /// Whether the node refused the connection's protocol version, answering
+    /// OPTIONS or STARTUP with a protocol error.
+    pub(crate) fn is_protocol_version_refused(&self) -> bool {
+        matches!(
+            self,
+            ConnectionError::ConnectionSetupRequestError(ConnectionSetupRequestError {
+                request_kind: CqlRequestKind::Options | CqlRequestKind::Startup,
+                error: ConnectionSetupRequestErrorKind::DbError(DbError::ProtocolError, _),
+            })
+        )
+    }
 }
 
 /// Error returned from custom implementations of [AddressTranslator](crate::policies::address_translator::AddressTranslator)

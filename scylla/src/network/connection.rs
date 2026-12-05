@@ -1,9 +1,9 @@
 use super::tls::{TlsConfig, TlsProvider};
 use crate::authentication::AuthenticatorProvider;
-use crate::client::Compression;
 use crate::client::SelfIdentity;
 use crate::client::driver_config::DriverConfigReporter;
 use crate::client::pager::{NextRowError, QueryPager};
+use crate::client::{Compression, ProtocolVersionPolicy};
 use crate::cluster::NodeAddr;
 use crate::cluster::metadata::{PeerEndpoint, UntranslatedEndpoint};
 use crate::errors::{
@@ -12,6 +12,7 @@ use crate::errors::{
     InternalRequestError, RequestAttemptError, ResponseParseError, TranslationError,
     UseKeyspaceError,
 };
+use crate::frame::ProtocolVersion;
 use crate::frame::frame_errors::{CqlRequestSerializationError, CqlResponseParseError};
 use crate::frame::protocol_features::ProtocolFeatures;
 use crate::frame::request::CqlRequestKind;
@@ -21,6 +22,7 @@ use crate::frame::response::authenticate::Authenticate;
 use crate::frame::response::result::{ResultMetadata, TableSpec};
 use crate::frame::response::{self, error};
 use crate::frame::response::{Error, Response};
+use crate::frame::segment::{self, EnvelopeAssembler, SegmentEncoder};
 use crate::frame::types::SerialConsistency;
 use crate::frame::{
     self, FrameParams, SerializedRequest,
@@ -52,6 +54,7 @@ use std::convert::TryFrom;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU64;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering as AtomicOrdering};
 use std::time::Duration;
 use std::{
     cmp::Ordering,
@@ -150,6 +153,37 @@ struct RouterHandle {
     /// already hold, so the hint needs no extra plumbing through
     /// `HostConnectionConfig` or `router()`.
     keepalive_hint: Notify,
+
+    /// The protocol version of this connection.
+    protocol_version: ProtocolVersion,
+
+    /// Whether v5 segments are compressed with LZ4, set before STARTUP is sent.
+    segments_lz4: AtomicBool,
+
+    /// Set when the connection is set up (handshake, authentication and
+    /// registration done). Keepalives wait for it: OPTIONS sent during the
+    /// handshake could cross the switch to v5 framing, and Cassandra refuses
+    /// them while authenticating.
+    setup_done: AtomicBool,
+    /// Notified when `setup_done` is set.
+    setup_finished: Notify,
+
+    /// How messages are framed on the wire; see [`Framing`]. The reader
+    /// switches it when it receives the server's response to STARTUP, before
+    /// handing the response on, so every later request is framed.
+    framing: AtomicU8,
+}
+
+/// The values of [`RouterHandle::framing`].
+struct Framing;
+
+impl Framing {
+    /// Bare envelopes: protocol v4, and the v5 handshake.
+    const ENVELOPES: u8 = 0;
+    /// Protocol v5 segments.
+    const SEGMENTS: u8 = 1;
+    /// Protocol v5 segments compressed with LZ4.
+    const SEGMENTS_LZ4: u8 = 2;
 }
 
 impl RouterHandle {
@@ -308,6 +342,7 @@ pub(crate) struct ConnectionConfig {
     pub(crate) local_ip_address: Option<IpAddr>,
     pub(crate) shard_aware_local_port_range: ShardAwarePortRange,
     pub(crate) compression: Option<Compression>,
+    pub(crate) protocol_version: ProtocolVersionPolicy,
     pub(crate) tcp_socket_options: TcpSocketOptions,
     pub(crate) timestamp_generator: Option<Arc<dyn TimestampGenerator>>,
     pub(crate) tls_provider: Option<TlsProvider>,
@@ -383,6 +418,8 @@ impl ConnectionConfig {
             local_ip_address: self.local_ip_address,
             shard_aware_local_port_range: self.shard_aware_local_port_range.clone(),
             compression: self.compression,
+            protocol_version: self.protocol_version,
+            negotiated_version: Default::default(),
             tcp_socket_options: self.tcp_socket_options.clone(),
             timestamp_generator: self.timestamp_generator.clone(),
             tls_config,
@@ -411,6 +448,11 @@ pub(crate) struct HostConnectionConfig {
     pub(crate) local_ip_address: Option<IpAddr>,
     pub(crate) shard_aware_local_port_range: ShardAwarePortRange,
     pub(crate) compression: Option<Compression>,
+    pub(crate) protocol_version: ProtocolVersionPolicy,
+    /// With [`ProtocolVersionPolicy::Highest`], the number of the version the
+    /// host last negotiated (0 if none yet), shared by the connections of the
+    /// host's pool.
+    pub(crate) negotiated_version: Arc<AtomicU8>,
     pub(crate) tcp_socket_options: TcpSocketOptions,
     pub(crate) timestamp_generator: Option<Arc<dyn TimestampGenerator>>,
     pub(crate) tls_config: Option<TlsConfig>,
@@ -441,6 +483,8 @@ impl Default for HostConnectionConfig {
             local_ip_address: None,
             shard_aware_local_port_range: ShardAwarePortRange::EPHEMERAL_PORT_RANGE,
             compression: None,
+            protocol_version: ProtocolVersionPolicy::V4,
+            negotiated_version: Default::default(),
             tcp_socket_options: TcpSocketOptions::default(),
             timestamp_generator: None,
             event_sender: None,
@@ -477,6 +521,7 @@ impl Default for ConnectionConfig {
             local_ip_address: None,
             shard_aware_local_port_range: ShardAwarePortRange::EPHEMERAL_PORT_RANGE,
             compression: None,
+            protocol_version: ProtocolVersionPolicy::V4,
             tcp_socket_options: TcpSocketOptions::default(),
             timestamp_generator: None,
             tls_provider: None,
@@ -533,6 +578,7 @@ impl Connection {
         connect_address: SocketAddr,
         source_port: Option<u16>,
         config: HostConnectionConfig,
+        protocol_version: ProtocolVersion,
     ) -> Result<(Self, ErrorReceiver), ConnectionError> {
         #[cfg(test)]
         if let Some(transport_factory) = &config.transport_factory {
@@ -543,6 +589,7 @@ impl Connection {
                 duplex,
                 connect_address,
                 config,
+                protocol_version,
                 #[cfg(test)]
                 None,
             )
@@ -576,6 +623,7 @@ impl Connection {
             stream,
             connect_address,
             config,
+            protocol_version,
             #[cfg(test)]
             socket,
         )
@@ -586,6 +634,7 @@ impl Connection {
         stream: impl SplitTransport,
         connect_address: SocketAddr,
         config: HostConnectionConfig,
+        protocol_version: ProtocolVersion,
         #[cfg(test)] socket: Option<socket2::Socket>,
     ) -> Result<(Self, ErrorReceiver), ConnectionError> {
         // TODO: What should be the size of the channel?
@@ -596,6 +645,11 @@ impl Connection {
             submit_channel: sender,
             streams: StreamSlots::new(),
             keepalive_hint: Notify::new(),
+            protocol_version,
+            segments_lz4: AtomicBool::new(false),
+            setup_done: AtomicBool::new(false),
+            setup_finished: Notify::new(),
+            framing: AtomicU8::new(Framing::ENVELOPES),
         });
 
         let _worker_handle = Self::run_router(
@@ -608,10 +662,15 @@ impl Connection {
         )
         .await?;
 
+        let mut protocol_features = ProtocolFeatures::default();
+        protocol_features.protocol_version = protocol_version;
         let connection = Connection {
             _worker_handle,
             config,
-            features: Default::default(),
+            features: ConnectionFeatures {
+                protocol_features,
+                ..Default::default()
+            },
             connect_address,
             router_handle,
             #[cfg(test)]
@@ -998,31 +1057,7 @@ impl Connection {
         query_response: &QueryResponse,
     ) {
         if let Response::Result(result::Result::Rows(rows_result)) = &query_response.response {
-            // New metadata doesn't have id, so nothing to update.
-            if rows_result.0.metadata().id().is_none() {
-                return;
-            }
-
-            let current_metadata = prepared_statement.get_current_result_metadata();
-
-            let updated_id = rows_result.0.metadata().id() != current_metadata.id();
-            // If server sent us real ID in PREPARED, but sent us no metadata,
-            // we will send empty id in EXECUTE. This forces server to resend id, and metadata.
-            // In this case id will be the same, but there will be some columns.
-            let same_id_but_non_empty = (!updated_id)
-                && current_metadata.col_count() == 0
-                && rows_result.0.metadata().col_count() != 0;
-
-            if updated_id || same_id_but_non_empty {
-                // Metadata in response is either cached metadata extracted from statement, or a new extracted from response.
-                // If the id differs from the one in prepared statement, I see 2 possibilities:
-                // 1. Metadata changed, and was already updated on PreparedStatement by another execution.
-                // 2. Metadata changed, and was not yet updated on PreparedStatement.
-                // We could distinguish those two cases by checking id on cached_metadata, but it is not necessary,
-                // because in both cases we should, or at least may, update the metadata on PreparedStatement.
-                let metadata = rows_result.0.metadata().clone().into_owned();
-                prepared_statement.update_current_result_metadata(Arc::new(metadata));
-            }
+            prepared_statement.update_result_metadata_from_rows(&rows_result.0);
         }
     }
 
@@ -1033,7 +1068,7 @@ impl Connection {
         // such extracted metadata, leading to self-referential struct problem.
         statement_metadata: &'statement Arc<ResultMetadata<'static>>,
     ) -> CachedMetadataParameters<'statement> {
-        let has_metadata_extension = self.features.protocol_features.scylla_metadata_id_supported;
+        let has_metadata_extension = self.features.protocol_features.result_metadata_id_in_use();
         let skip_metadata = {
             // If the metadata id extension is supported, there is usually no point in not caching metadata.
             // There is one case where we still want to request new result metadata: if the current one has 0
@@ -1535,7 +1570,12 @@ impl Connection {
         } else {
             None
         };
-        SerializedRequest::make(request, compression, tracing)
+        SerializedRequest::make_for_version(
+            request,
+            self.features.protocol_features.protocol_version,
+            compression,
+            tracing,
+        )
     }
 
     fn parse_task_response(
@@ -1695,7 +1735,7 @@ impl Connection {
             async move {
                 Self::reader(
                     BufReader::with_capacity(READ_BUFFER_SIZE, read_half),
-                    &router_handle.streams,
+                    &router_handle,
                     event_sender,
                     compression,
                 )
@@ -1704,7 +1744,10 @@ impl Connection {
         }));
 
         let (result, reader_finished) = {
-            let w = Self::writer(write_half, &mut receiver, write_coalescing_delay);
+            // Only v5 connections switch to segments.
+            let framing = (router_handle.protocol_version >= ProtocolVersion::V5)
+                .then_some(&router_handle.framing);
+            let w = Self::writer(write_half, &mut receiver, write_coalescing_delay, framing);
             let o = Self::orphaner(streams);
             // Unlike `try_join!`, this gives each future its own waker, so a wakeup
             // polls only the futures that were woken. Writes then don't poll the
@@ -1749,14 +1792,59 @@ impl Connection {
 
     async fn reader(
         mut read_half: impl AsyncRead + Unpin,
-        streams: &StreamSlots,
+        router_handle: &RouterHandle,
         event_sender: Option<mpsc::Sender<Event>>,
         compression: Option<Compression>,
     ) -> Result<(), BrokenConnectionError> {
+        let streams = &router_handle.streams;
+        // Set once protocol v5 framing starts: whether segments use LZ4, and the
+        // envelopes taken out of the segments.
+        let mut segments: Option<(bool, EnvelopeAssembler)> = None;
         loop {
-            let (params, opcode, body) = frame::read_response_frame(&mut read_half)
-                .await
-                .map_err(BrokenConnectionErrorKind::FrameHeaderParseError)?;
+            let (mut params, opcode, body) = match &mut segments {
+                None => {
+                    let envelope = frame::read_response_frame(&mut read_half)
+                        .await
+                        .map_err(BrokenConnectionErrorKind::FrameHeaderParseError)?;
+                    let (params, opcode, _) = &envelope;
+                    // The server frames everything after its response to a v5 STARTUP.
+                    if params.version & 0x7F >= ProtocolVersion::V5.as_u8()
+                        && matches!(opcode, ResponseOpcode::Ready | ResponseOpcode::Authenticate)
+                    {
+                        let lz4 = router_handle.segments_lz4.load(AtomicOrdering::Acquire);
+                        let framing = if lz4 {
+                            Framing::SEGMENTS_LZ4
+                        } else {
+                            Framing::SEGMENTS
+                        };
+                        router_handle
+                            .framing
+                            .store(framing, AtomicOrdering::Release);
+                        segments = Some((lz4, EnvelopeAssembler::default()));
+                    }
+                    envelope
+                }
+                Some((lz4, assembler)) => match assembler
+                    .next_envelope()
+                    .map_err(BrokenConnectionErrorKind::FrameHeaderParseError)?
+                {
+                    Some(envelope) => envelope,
+                    None => {
+                        let segment = segment::read_segment(&mut read_half, *lz4)
+                            .await
+                            .map_err(BrokenConnectionErrorKind::FrameHeaderParseError)?;
+                        assembler
+                            .push(segment)
+                            .map_err(BrokenConnectionErrorKind::FrameHeaderParseError)?;
+                        continue;
+                    }
+                },
+            };
+
+            // v5 compresses segments; the envelope's compression flag is ignored.
+            if params.version & 0x7F >= ProtocolVersion::V5.as_u8() {
+                params.flags &= !frame::flag::COMPRESSION;
+            }
             let response = TaskResponse {
                 params,
                 opcode,
@@ -1797,29 +1885,48 @@ impl Connection {
         mut write_half: impl AsyncWrite + Unpin,
         request_receiver: &mut mpsc::Receiver<SerializedRequest>,
         write_coalescing_delay: Option<WriteCoalescingDelay>,
+        framing: Option<&AtomicU8>,
     ) -> Result<(), BrokenConnectionError> {
         let mut buf: Vec<u8> = Vec::with_capacity(WRITE_BATCH_SIZE);
+        // Created when protocol v5 framing starts.
+        let mut segments: Option<SegmentEncoder> = None;
         // When the Connection object is dropped, the sender half
         // of the channel will be dropped, this task will return an error
         // and the whole worker will be stopped
         while let Some(mut req) = request_receiver.recv().await {
             let mut num_requests = 0;
             let mut total_sent = 0;
+            // Bytes of requests in `buf`, which LZ4 segments hold compressed.
+            let mut batch_size = 0;
             loop {
+                // Checked for every request: the switch can come during a batch,
+                // e.g. while waiting for more requests to coalesce.
+                if let Some(framing) = framing.filter(|_| segments.is_none()) {
+                    match framing.load(AtomicOrdering::Acquire) {
+                        Framing::SEGMENTS => segments = Some(SegmentEncoder::new(false)),
+                        Framing::SEGMENTS_LZ4 => segments = Some(SegmentEncoder::new(true)),
+                        _ => {}
+                    }
+                }
                 let req_data: &[u8] = req.get_data();
                 total_sent += req_data.len();
                 num_requests += 1;
-                if buf.len() + req_data.len() > WRITE_BATCH_SIZE {
-                    Self::write_batch(&mut write_half, &mut buf).await?;
+                if batch_size + req_data.len() > WRITE_BATCH_SIZE {
+                    Self::write_batch(&mut write_half, &mut buf, segments.as_mut()).await?;
+                    batch_size = 0;
                 }
-                if req_data.len() >= WRITE_BATCH_SIZE {
+                match &mut segments {
+                    Some(encoder) => encoder.push_envelope(req_data, &mut buf),
                     // Large requests skip the buffer.
-                    Self::write_all(&mut write_half, req_data).await?;
-                } else {
-                    buf.extend_from_slice(req_data);
-                    if buf.len() == WRITE_BATCH_SIZE {
-                        Self::write_batch(&mut write_half, &mut buf).await?;
+                    None if req_data.len() >= WRITE_BATCH_SIZE => {
+                        Self::write_all(&mut write_half, req_data).await?
                     }
+                    None => buf.extend_from_slice(req_data),
+                }
+                batch_size += req_data.len();
+                if batch_size >= WRITE_BATCH_SIZE {
+                    Self::write_batch(&mut write_half, &mut buf, segments.as_mut()).await?;
+                    batch_size = 0;
                 }
                 drop(req);
                 req = match request_receiver.try_recv() {
@@ -1847,20 +1954,29 @@ impl Connection {
                 }
             }
             trace!("Sending {} requests; {} bytes", num_requests, total_sent);
-            Self::write_batch(&mut write_half, &mut buf).await?;
+            Self::write_batch(&mut write_half, &mut buf, segments.as_mut()).await?;
         }
 
         Ok(())
     }
 
-    /// Writes and clears `buf`, which holds whole frames.
+    /// Writes and clears `buf`, which holds whole envelopes, or the segments of
+    /// `segments` once its open segment is finished.
     async fn write_batch(
         write_half: &mut (impl AsyncWrite + Unpin),
         buf: &mut Vec<u8>,
+        segments: Option<&mut SegmentEncoder>,
     ) -> Result<(), BrokenConnectionError> {
+        if let Some(encoder) = segments {
+            encoder.finish(buf);
+        }
         if !buf.is_empty() {
             Self::write_all(write_half, buf).await?;
             buf.clear();
+            // A large v5 request is copied into segments here; don't keep its memory.
+            if buf.capacity() > 2 * WRITE_BATCH_SIZE {
+                buf.shrink_to(WRITE_BATCH_SIZE);
+            }
         }
         Ok(())
     }
@@ -1911,8 +2027,13 @@ impl Connection {
             let keepalive_error = |req_err: InternalRequestError| -> BrokenConnectionError {
                 BrokenConnectionErrorKind::KeepaliveRequestError(Arc::new(req_err)).into()
             };
-            let request = SerializedRequest::make(&Options, None, false)
-                .map_err(|e| keepalive_error(e.into()))?;
+            let request = SerializedRequest::make_for_version(
+                &Options,
+                router_handle.protocol_version,
+                None,
+                false,
+            )
+            .map_err(|e| keepalive_error(e.into()))?;
             router_handle
                 .send_request(request)
                 .await
@@ -1944,6 +2065,25 @@ impl Connection {
                     }
                 }
 
+                if !router_handle.setup_done.load(AtomicOrdering::Acquire) {
+                    // A handshake that stalls fails like an unanswered keepalive.
+                    if let Some(timeout) = keepalive_timeout {
+                        let finished = router_handle.setup_finished.notified();
+                        if tokio::time::timeout(timeout, finished).await.is_err()
+                            && !router_handle.setup_done.load(AtomicOrdering::Acquire)
+                        {
+                            warn!(
+                                "Timed out while setting up the connection to node {}",
+                                node_address
+                            );
+                            return Err(BrokenConnectionErrorKind::KeepaliveTimeout(
+                                node_address.ip(),
+                            )
+                            .into());
+                        }
+                    }
+                    continue;
+                }
                 let keepalive_query = issue_keepalive_query(&router_handle);
                 let query_result = if let Some(timeout) = keepalive_timeout {
                     match tokio::time::timeout(timeout, keepalive_query).await {
@@ -2190,12 +2330,63 @@ pub(crate) async fn open_connection(
     source_port: Option<u16>,
     config: &HostConnectionConfig,
 ) -> Result<(Connection, ErrorReceiver), ConnectionError> {
+    let snappy = config.compression == Some(Compression::Snappy);
+    match config.protocol_version {
+        ProtocolVersionPolicy::V4 => {
+            open_connection_with_version(endpoint, source_port, config, ProtocolVersion::V4).await
+        }
+        ProtocolVersionPolicy::V5 => {
+            open_connection_with_version(endpoint, source_port, config, ProtocolVersion::V5).await
+        }
+        // v5 has no Snappy compression.
+        ProtocolVersionPolicy::Highest if snappy => {
+            open_connection_with_version(endpoint, source_port, config, ProtocolVersion::V4).await
+        }
+        ProtocolVersionPolicy::Highest => {
+            let negotiated = &config.negotiated_version;
+            // A node that refused v5 keeps v4 until the session is restarted.
+            if ProtocolVersion::from_u8(negotiated.load(AtomicOrdering::Relaxed))
+                == Some(ProtocolVersion::V4)
+            {
+                return open_connection_with_version(
+                    endpoint,
+                    source_port,
+                    config,
+                    ProtocolVersion::V4,
+                )
+                .await;
+            }
+            match open_connection_with_version(endpoint, source_port, config, ProtocolVersion::V5)
+                .await
+            {
+                Err(err) if err.is_protocol_version_refused() => {
+                    debug!(
+                        "[{}] Node refused protocol v5 ({}), using v4",
+                        endpoint.address(),
+                        err
+                    );
+                    negotiated.store(ProtocolVersion::V4.as_u8(), AtomicOrdering::Relaxed);
+                    open_connection_with_version(endpoint, source_port, config, ProtocolVersion::V4)
+                        .await
+                }
+                result => result,
+            }
+        }
+    }
+}
+
+async fn open_connection_with_version(
+    endpoint: &UntranslatedEndpoint,
+    source_port: Option<u16>,
+    config: &HostConnectionConfig,
+    protocol_version: ProtocolVersion,
+) -> Result<(Connection, ErrorReceiver), ConnectionError> {
     /* Translate the address, if applicable. */
     let addr = maybe_translated_addr(endpoint, config.address_translator.as_deref()).await?;
 
     /* Setup connection on TCP level and prepare for sending/receiving CQL frames. */
     let (mut connection, error_receiver) =
-        Connection::new(addr, source_port, config.clone()).await?;
+        Connection::new(addr, source_port, config.clone(), protocol_version).await?;
 
     /* Perform OPTIONS/SUPPORTED/STARTUP handshake. */
 
@@ -2259,7 +2450,8 @@ pub(crate) async fn open_connection(
         });
 
     // Parse nonstandard protocol extensions.
-    let protocol_features = ProtocolFeatures::parse_from_supported(&supported.options);
+    let mut protocol_features = ProtocolFeatures::parse_from_supported(&supported.options);
+    protocol_features.protocol_version = protocol_version;
 
     // At the beginning, Connection assumes no sharding and no protocol extensions;
     // now that we know them, let's turn them on in the driver.
@@ -2312,7 +2504,14 @@ pub(crate) async fn open_connection(
     // Optional compression.
     if let Some(compression) = &config.compression {
         let compression_str = compression.as_str();
-        if supported_compression.iter().any(|c| c == compression_str) {
+        if protocol_version >= ProtocolVersion::V5 && *compression != Compression::Lz4 {
+            tracing::warn!(
+                "Compression <{}> is not available in protocol {}. Falling back to no compression",
+                compression_str,
+                protocol_version
+            );
+            connection.config.compression = None;
+        } else if supported_compression.iter().any(|c| c == compression_str) {
             // Compression is reported to be supported by the server,
             // request it from the server
             options.insert(
@@ -2329,6 +2528,15 @@ pub(crate) async fn open_connection(
         }
     }
 
+    // v5 compresses segments instead of messages; the reader and writer switch
+    // to segments after the response to STARTUP.
+    if protocol_version >= ProtocolVersion::V5 {
+        connection.router_handle.segments_lz4.store(
+            connection.config.compression == Some(Compression::Lz4),
+            AtomicOrdering::Release,
+        );
+    }
+
     /* Send the STARTUP frame with all the requested options. */
     let startup_result = connection.startup(options).await?;
     match startup_result {
@@ -2343,6 +2551,11 @@ pub(crate) async fn open_connection(
         connection.register(event_types.clone()).await?;
     }
 
+    connection
+        .router_handle
+        .setup_done
+        .store(true, AtomicOrdering::Release);
+    connection.router_handle.setup_finished.notify_waiters();
     Ok((connection, error_receiver))
 }
 
@@ -2561,8 +2774,8 @@ mod tests {
     use tokio::time::Instant;
 
     use super::{
-        Connection, HostConnectionConfig, WRITE_BATCH_SIZE, WriteCoalescingDelay, open_connection,
-        options,
+        Connection, Framing, HostConnectionConfig, WRITE_BATCH_SIZE, WriteCoalescingDelay,
+        open_connection, options,
     };
     use crate::cluster::metadata::UntranslatedEndpoint;
     use crate::cluster::node::ResolvedContactPoint;
@@ -2582,6 +2795,7 @@ mod tests {
     use std::net::SocketAddr;
     use std::num::NonZeroU64;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
     use std::time::Duration;
     use tokio::io::AsyncWrite;
     use uuid::Uuid;
@@ -3019,6 +3233,111 @@ mod tests {
         assert_unexpected_response(err);
 
         fixture.finish().await;
+    }
+
+    /// With `ProtocolVersionPolicy::Highest`, a node that refuses the v5 OPTIONS
+    /// with a protocol error is connected to again, on v4.
+    #[tokio::test]
+    async fn highest_protocol_version_falls_back_to_v4() {
+        use crate::client::ProtocolVersionPolicy;
+        use crate::frame::ProtocolVersion;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+        setup_tracing();
+
+        async fn read_frame(socket: &mut TcpStream) -> [u8; 9] {
+            let mut header = [0u8; 9];
+            socket.read_exact(&mut header).await.unwrap();
+            let len = u32::from_be_bytes(header[5..9].try_into().unwrap()) as usize;
+            socket.read_exact(&mut vec![0u8; len]).await.unwrap();
+            header
+        }
+        async fn respond(socket: &mut TcpStream, request: [u8; 9], opcode: u8, body: &[u8]) {
+            let mut frame = vec![0x84, 0, request[2], request[3], opcode];
+            frame.extend((body.len() as u32).to_be_bytes());
+            frame.extend(body);
+            socket.write_all(&frame).await.unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut versions = Vec::new();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let options = read_frame(&mut socket).await;
+            versions.push(options[0]);
+            let mut error = 0x000A_i32.to_be_bytes().to_vec();
+            let message = b"Invalid or unsupported protocol version (5)";
+            error.extend((message.len() as u16).to_be_bytes());
+            error.extend(message);
+            respond(&mut socket, options, 0x00, &error).await;
+            drop(socket);
+
+            let mut sockets = Vec::new();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let options = read_frame(&mut socket).await;
+                versions.push(options[0]);
+                // SUPPORTED with an empty multimap.
+                respond(&mut socket, options, 0x06, &[0, 0]).await;
+                let startup = read_frame(&mut socket).await;
+                versions.push(startup[0]);
+                respond(&mut socket, startup, 0x02, &[]).await;
+                sockets.push(socket);
+            }
+            (versions, sockets)
+        });
+
+        // The host negotiated v5 before, and now refuses it.
+        let config = HostConnectionConfig {
+            protocol_version: ProtocolVersionPolicy::Highest,
+            negotiated_version: Arc::new(AtomicU8::new(5)),
+            ..Default::default()
+        };
+        let endpoint = UntranslatedEndpoint::ContactPoint(ResolvedContactPoint { address });
+        let (connection, _) = open_connection(&endpoint, None, &config).await.unwrap();
+        assert_eq!(
+            connection.features.protocol_features.protocol_version,
+            ProtocolVersion::V4
+        );
+        // The next connection to the host doesn't try v5 again.
+        open_connection(&endpoint, None, &config).await.unwrap();
+        let (versions, _sockets) = server.await.unwrap();
+        assert_eq!(versions, [5, 4, 4, 4, 4]);
+    }
+
+    /// A handshake the server stops answering fails after the keepalive timeout.
+    #[tokio::test]
+    async fn stalled_handshake_fails() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        setup_tracing();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut header = [0u8; 9];
+            socket.read_exact(&mut header).await.unwrap();
+            // SUPPORTED with an empty multimap, then silence after STARTUP.
+            let supported = [0x84, 0, header[2], header[3], 0x06, 0, 0, 0, 2, 0, 0];
+            socket.write_all(&supported).await.unwrap();
+            let mut rest = vec![0u8; 1024];
+            let _ = socket.read(&mut rest).await;
+            std::future::pending::<()>().await;
+        });
+        let config = HostConnectionConfig {
+            keepalive_interval: Some(Duration::from_millis(20)),
+            keepalive_timeout: Some(Duration::from_millis(20)),
+            ..Default::default()
+        };
+        let endpoint = UntranslatedEndpoint::ContactPoint(ResolvedContactPoint { address });
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            open_connection(&endpoint, None, &config),
+        )
+        .await
+        .expect("the handshake didn't fail");
+        assert!(result.is_err());
+        server.abort();
     }
 
     #[tokio::test]
@@ -3741,7 +4060,8 @@ mod tests {
         let coalescing = Some(WriteCoalescingDelay::Milliseconds(
             NonZeroU64::new(50).unwrap(),
         ));
-        let writing = Connection::writer(&mut writer, &mut rx, coalescing);
+        let framing = AtomicU8::new(Framing::ENVELOPES);
+        let writing = Connection::writer(&mut writer, &mut rx, coalescing, Some(&framing));
         assert!(
             tokio::time::timeout(Duration::from_millis(1), writing)
                 .await
@@ -3749,6 +4069,64 @@ mod tests {
         );
         let sizes: Vec<usize> = writer.writes.iter().map(|w| w.0).collect();
         assert_eq!(sizes, [WRITE_BATCH_SIZE]);
+    }
+
+    /// Requests written after the switch to segments are framed, also when
+    /// the switch comes in the middle of a batch.
+    #[tokio::test(start_paused = true)]
+    async fn framing_switch_applies_within_a_batch() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let framing = AtomicU8::new(Framing::ENVELOPES);
+        let mut writer = RecordingWriter::default();
+        let coalescing = Some(WriteCoalescingDelay::Milliseconds(
+            NonZeroU64::new(50).unwrap(),
+        ));
+        tx.try_send(frame_of_size(100)).unwrap();
+        let writing = Connection::writer(&mut writer, &mut rx, coalescing, Some(&framing));
+        let switch = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            framing.store(Framing::SEGMENTS, AtomicOrdering::Release);
+            tx.try_send(frame_of_size(200)).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        tokio::select! {
+            _ = writing => unreachable!(),
+            () = switch => {}
+        }
+        let written: usize = writer.writes.iter().map(|w| w.0).sum();
+        // The second request in a segment: 6-byte header, 4-byte trailer.
+        assert_eq!(written, 100 + 6 + 200 + 4);
+    }
+
+    /// With LZ4 segments, the batch is counted in request bytes, not in the
+    /// compressed bytes written so far.
+    #[tokio::test(start_paused = true)]
+    async fn lz4_write_batch_is_counted_in_request_bytes() {
+        let (tx, mut rx) = mpsc::channel(2);
+        for _ in 0..2 {
+            tx.try_send(frame_of_size(WRITE_BATCH_SIZE / 2)).unwrap();
+        }
+        let framing = AtomicU8::new(Framing::SEGMENTS_LZ4);
+        let mut writer = RecordingWriter::default();
+        let coalescing = Some(WriteCoalescingDelay::Milliseconds(
+            NonZeroU64::new(50).unwrap(),
+        ));
+        let writing = Connection::writer(&mut writer, &mut rx, coalescing, Some(&framing));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), writing)
+                .await
+                .is_err()
+        );
+        assert_eq!(writer.writes.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn write_buffer_grown_by_a_large_request_is_released() {
+        let mut buf = vec![0u8; 10 * WRITE_BATCH_SIZE];
+        Connection::write_batch(&mut RecordingWriter::default(), &mut buf, None)
+            .await
+            .unwrap();
+        assert!(buf.capacity() <= 2 * WRITE_BATCH_SIZE);
     }
 
     #[tokio::test]
@@ -3765,11 +4143,301 @@ mod tests {
         }
         drop(tx);
         let mut writer = RecordingWriter::default();
-        Connection::writer(&mut writer, &mut rx, None)
+        let framing = AtomicU8::new(Framing::ENVELOPES);
+        Connection::writer(&mut writer, &mut rx, None, Some(&framing))
             .await
             .unwrap();
         let written: Vec<usize> = writer.writes.iter().map(|w| w.0).collect();
         assert_eq!(written, sizes);
         assert_eq!([writer.writes[2].1, writer.writes[3].1], large[..]);
+    }
+
+    use scylla_cql::frame::types as wire;
+
+    /// What a fake server received: whether it was framed, the opcode and the body.
+    type Received = Arc<std::sync::Mutex<Vec<(bool, u8, Vec<u8>)>>>;
+
+    /// A server speaking protocol v5 to one connection: bare envelopes until
+    /// it answers STARTUP with `startup_reply`, segments after that. `handle`
+    /// answers every framed request with an opcode and a body. Replies to
+    /// STARTUP and to framed requests wait `reply_delay`. Records what it
+    /// receives in `received`.
+    async fn fake_v5_server(
+        listener: tokio::net::TcpListener,
+        startup_reply: (u8, Vec<u8>),
+        reply_delay: Duration,
+        mut handle: impl FnMut(u8, &[u8]) -> (u8, Vec<u8>) + Send + 'static,
+        received: Received,
+    ) {
+        use crate::frame::segment::{SegmentEncoder, read_segment};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let envelope = |stream: [u8; 2], opcode: u8, body: &[u8]| {
+            let mut e = vec![0x85, 0, stream[0], stream[1], opcode];
+            e.extend((body.len() as u32).to_be_bytes());
+            e.extend(body);
+            e
+        };
+        let (socket, _) = listener.accept().await.unwrap();
+        let (mut reader, mut writer) = socket.into_split();
+        loop {
+            let mut header = [0u8; 9];
+            reader.read_exact(&mut header).await.unwrap();
+            let mut body = vec![0u8; u32::from_be_bytes(header[5..9].try_into().unwrap()) as usize];
+            reader.read_exact(&mut body).await.unwrap();
+            received.lock().unwrap().push((false, header[4], body));
+            let stream = [header[2], header[3]];
+            match header[4] {
+                // OPTIONS: an empty SUPPORTED.
+                0x05 => writer
+                    .write_all(&envelope(stream, 0x06, &[0, 0]))
+                    .await
+                    .unwrap(),
+                // STARTUP
+                0x01 => {
+                    tokio::time::sleep(reply_delay).await;
+                    let (opcode, body) = &startup_reply;
+                    writer
+                        .write_all(&envelope(stream, *opcode, body))
+                        .await
+                        .unwrap();
+                    break;
+                }
+                opcode => panic!("unexpected bare opcode {opcode}"),
+            }
+        }
+        let mut encoder = SegmentEncoder::new(false);
+        let mut payload = Vec::new();
+        loop {
+            let Ok(segment) = read_segment(&mut reader, false).await else {
+                return;
+            };
+            payload.extend_from_slice(&segment.payload);
+            let mut out = Vec::new();
+            while payload.len() >= 9 {
+                let len = u32::from_be_bytes(payload[5..9].try_into().unwrap()) as usize;
+                let request: Vec<u8> = payload.drain(..9 + len).collect();
+                let (opcode, body) = (request[4], &request[9..]);
+                received.lock().unwrap().push((true, opcode, body.to_vec()));
+                let (reply, reply_body) = handle(opcode, body);
+                encoder.push_envelope(
+                    &envelope([request[2], request[3]], reply, &reply_body),
+                    &mut out,
+                );
+            }
+            encoder.finish(&mut out);
+            tokio::time::sleep(reply_delay).await;
+            writer.write_all(&out).await.unwrap();
+        }
+    }
+
+    fn v5_config() -> HostConnectionConfig {
+        HostConnectionConfig {
+            protocol_version: crate::client::ProtocolVersionPolicy::V5,
+            ..Default::default()
+        }
+    }
+
+    async fn v5_listener() -> (tokio::net::TcpListener, UntranslatedEndpoint) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        (
+            listener,
+            UntranslatedEndpoint::ContactPoint(ResolvedContactPoint { address }),
+        )
+    }
+
+    /// Keepalives wait until the connection is set up, then go out framed.
+    #[tokio::test]
+    async fn v5_keepalives_start_after_the_handshake() {
+        setup_tracing();
+        let (listener, endpoint) = v5_listener().await;
+        let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server = tokio::spawn(fake_v5_server(
+            listener,
+            (0x02, Vec::new()),
+            Duration::from_millis(100),
+            |opcode, _| match opcode {
+                0x05 => (0x06, vec![0, 0]),
+                opcode => panic!("unexpected opcode {opcode}"),
+            },
+            Arc::clone(&received),
+        ));
+        let config = HostConnectionConfig {
+            keepalive_interval: Some(Duration::from_millis(10)),
+            ..v5_config()
+        };
+        let (_connection, _) = open_connection(&endpoint, None, &config).await.unwrap();
+        let framed_keepalive = || received.lock().unwrap().iter().any(|r| r.0 && r.1 == 0x05);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !framed_keepalive() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("no framed keepalive");
+        let bare: Vec<u8> = received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| !r.0)
+            .map(|r| r.1)
+            .collect();
+        assert_eq!(bare, [0x05, 0x01], "OPTIONS and STARTUP only");
+        server.abort();
+    }
+
+    /// After a v5 AUTHENTICATE, the authentication exchange is framed.
+    #[tokio::test]
+    async fn v5_authentication_is_framed() {
+        setup_tracing();
+        let (listener, endpoint) = v5_listener().await;
+        let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut authenticator = Vec::new();
+        wire::write_string(
+            "org.apache.cassandra.auth.PasswordAuthenticator",
+            &mut authenticator,
+        )
+        .unwrap();
+        let server = tokio::spawn(fake_v5_server(
+            listener,
+            (0x03, authenticator),
+            Duration::ZERO,
+            // AUTH_RESPONSE: AUTH_SUCCESS with a null token.
+            |opcode, _| match opcode {
+                0x0F => (0x10, (-1_i32).to_be_bytes().to_vec()),
+                opcode => panic!("unexpected opcode {opcode}"),
+            },
+            Arc::clone(&received),
+        ));
+        let config = HostConnectionConfig {
+            authenticator: Some(Arc::new(
+                crate::authentication::PlainTextAuthenticator::new(
+                    "user".to_owned(),
+                    "pass".to_owned(),
+                ),
+            )),
+            ..v5_config()
+        };
+        open_connection(&endpoint, None, &config).await.unwrap();
+        assert!(received.lock().unwrap().iter().any(|r| r.0 && r.1 == 0x0F));
+        server.abort();
+    }
+
+    /// EXECUTE sends the result metadata id from PREPARED, then the one a ROWS
+    /// response reports with METADATA_CHANGED.
+    #[tokio::test]
+    async fn v5_execute_uses_the_latest_result_metadata_id() {
+        setup_tracing();
+        let (listener, endpoint) = v5_listener().await;
+        let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+        // ks.t (a int, b int); the statement first knew only `a`.
+        let result_metadata = |flags: i32, new_id: Option<&[u8]>, columns: &[&str]| {
+            let mut m = Vec::new();
+            wire::write_int(flags | 0x0001, &mut m);
+            wire::write_int(columns.len() as i32, &mut m);
+            if let Some(id) = new_id {
+                wire::write_short_bytes(id, &mut m).unwrap();
+            }
+            wire::write_string("ks", &mut m).unwrap();
+            wire::write_string("t", &mut m).unwrap();
+            for column in columns {
+                wire::write_string(column, &mut m).unwrap();
+                wire::write_short(0x0009, &mut m);
+            }
+            m
+        };
+        let rows = |metadata: Vec<u8>| {
+            let mut r = 2_i32.to_be_bytes().to_vec();
+            r.extend(metadata);
+            wire::write_int(1, &mut r);
+            for value in [1_i32, 2] {
+                wire::write_int(4, &mut r);
+                wire::write_int(value, &mut r);
+            }
+            r
+        };
+        let prepared = {
+            let mut p = 4_i32.to_be_bytes().to_vec();
+            wire::write_short_bytes(b"stmt", &mut p).unwrap();
+            wire::write_short_bytes(b"A", &mut p).unwrap();
+            // Bind metadata: no variables.
+            for value in [0x0001, 0, 0] {
+                wire::write_int(value, &mut p);
+            }
+            wire::write_string("ks", &mut p).unwrap();
+            wire::write_string("t", &mut p).unwrap();
+            p.extend(result_metadata(0, None, &["a"]));
+            p
+        };
+        let server = tokio::spawn(fake_v5_server(
+            listener,
+            (0x02, Vec::new()),
+            Duration::ZERO,
+            {
+                let mut executes = 0;
+                move |opcode, body| match opcode {
+                    0x09 => (0x08, prepared.clone()),
+                    0x0A => {
+                        executes += 1;
+                        let mut body = body;
+                        wire::read_short_bytes(&mut body).unwrap();
+                        let id = wire::read_short_bytes(&mut body).unwrap();
+                        // Consistency, then the [int] flags.
+                        let skip_metadata = body[2 + 3] & 0x02 != 0;
+                        assert!(skip_metadata, "EXECUTE {executes} doesn't skip metadata");
+                        match (executes, id) {
+                            (1, b"A") => {
+                                (0x08, rows(result_metadata(0x0008, Some(b"B"), &["a", "b"])))
+                            }
+                            // NO_METADATA, with the column count.
+                            (2, b"B") => {
+                                (0x08, rows([0x0004_i32, 2].map(i32::to_be_bytes).concat()))
+                            }
+                            (n, id) => panic!("EXECUTE {n} sent result metadata id {id:?}"),
+                        }
+                    }
+                    opcode => panic!("unexpected opcode {opcode}"),
+                }
+            },
+            Arc::clone(&received),
+        ));
+        let (connection, _) = open_connection(&endpoint, None, &v5_config())
+            .await
+            .unwrap();
+        let statement = connection
+            .prepare(&Statement::new("SELECT * FROM ks.t"))
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let response = connection
+                .execute_raw_with_consistency(&super::ExecuteArgs {
+                    prepared_statement: &statement,
+                    values: &SerializedValues::new(),
+                    consistency: crate::statement::Consistency::One,
+                    serial_consistency: None,
+                    page_size: None,
+                    paging_state: &crate::response::PagingState::start(),
+                    tablet_block_hint: 0,
+                })
+                .await
+                .unwrap();
+            let rows = response
+                .into_non_error_query_response()
+                .unwrap()
+                .into_query_result_with_unknown_coordinator()
+                .unwrap()
+                .into_rows_result()
+                .unwrap();
+            assert_eq!(rows.single_row::<(i32, i32)>().unwrap(), (1, 2));
+        }
+        let executes = received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.1 == 0x0A)
+            .count();
+        assert_eq!(executes, 2);
+        server.abort();
     }
 }

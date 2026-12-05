@@ -7,6 +7,7 @@ use super::execution_profile::{ExecutionProfile, ExecutionProfileHandle};
 use super::pager::QueryPager;
 use super::{Compression, PoolSize, SelfIdentity, WriteCoalescingDelay};
 use crate::authentication::AuthenticatorProvider;
+use crate::client::ProtocolVersionPolicy;
 use crate::client::client_routes::ClientRoutesConfig;
 use crate::client::driver_config::DriverConfigReporter;
 use crate::client::execution::{
@@ -245,6 +246,11 @@ pub struct SessionConfig {
     /// If it's not supported by database server Session will fall back to no compression.
     pub compression: Option<Compression>,
 
+    /// Which version of the native protocol connections use.
+    ///
+    /// By default [`ProtocolVersionPolicy::V4`].
+    pub protocol_version: ProtocolVersionPolicy,
+
     /// Whether to set the nodelay TCP flag.
     pub tcp_nodelay: bool,
 
@@ -481,6 +487,7 @@ impl SessionConfig {
             local_ip_address: None,
             shard_aware_local_port_range: ShardAwarePortRange::EPHEMERAL_PORT_RANGE,
             compression: None,
+            protocol_version: ProtocolVersionPolicy::default(),
             tcp_nodelay: true,
             tcp_keepalive_interval: None,
             tcp_recv_buffer_size: None,
@@ -1497,6 +1504,7 @@ impl Session {
             local_ip_address: config.local_ip_address,
             shard_aware_local_port_range: config.shard_aware_local_port_range,
             compression: config.compression,
+            protocol_version: config.protocol_version,
             tcp_socket_options,
             timestamp_generator: config.timestamp_generator,
             tls_provider,

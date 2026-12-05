@@ -1,6 +1,7 @@
 use bytes::{Bytes, BytesMut};
 use futures::future::try_join_all;
 use itertools::Either;
+use scylla::client::ProtocolVersionPolicy;
 use scylla::client::caching_session::CachingSession;
 use scylla::client::execution_profile::ExecutionProfile;
 use scylla::client::session::Session;
@@ -359,7 +360,13 @@ pub(crate) fn create_new_session_builder() -> GenericSessionBuilder<impl Session
 
         let uri = std::env::var("SCYLLA_URI").unwrap_or_else(|_| "172.42.0.2:9042".to_string());
 
-        SessionBuilder::new().known_node(uri)
+        let builder = SessionBuilder::new().known_node(uri);
+        // Lets the whole suite run with another protocol version.
+        match std::env::var("SCYLLA_PROTOCOL_VERSION").as_deref() {
+            Ok("5") => builder.protocol_version(ProtocolVersionPolicy::V5),
+            Ok("highest") => builder.protocol_version(ProtocolVersionPolicy::Highest),
+            _ => builder,
+        }
     };
 
     // The reason why we enable so long waiting for TracingInfo is... Cassandra. (Yes, again.)

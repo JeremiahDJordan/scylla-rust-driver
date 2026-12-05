@@ -10,6 +10,7 @@ mod internal_requests;
 mod metrics;
 mod new_session;
 mod pager;
+mod protocol_v5;
 mod retries;
 mod schema_agreement;
 mod self_identity;
