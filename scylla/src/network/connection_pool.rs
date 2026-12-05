@@ -503,8 +503,8 @@ impl NodeConnectionPool {
         &self,
         f: impl FnOnce(&PoolConnections) -> T,
     ) -> Result<T, ConnectionPoolError> {
-        let conns = self.conns.load_full();
-        match &*conns {
+        let conns = self.conns.load();
+        match &**conns {
             MaybePoolConnections::Ready(pool_connections) => Ok(f(pool_connections)),
             MaybePoolConnections::Broken(err) => Err(ConnectionPoolError::Broken {
                 last_connection_error: err.clone(),
