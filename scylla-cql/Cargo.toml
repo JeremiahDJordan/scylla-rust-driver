@@ -66,27 +66,27 @@ unstable-python-rs = ["scylla-cql-core/unstable-python-rs"]
 ###########################
 scylla-cql-core = { version = "1.10.0", path = "../scylla-cql-core" }
 # AsyncRead trait used in read_response_frame
-tokio = { version = "1.40", features = ["io-util"] }
+tokio = { version = "1.54.1", features = ["io-util"] }
 # FrameSlice and other parts of public API
-bytes = "1.10"
+bytes = "1.12.2"
 # Tracing ids, CqlTimeuuid, ser/deser of CQL UUID
-uuid = "1.0"
+uuid = "1.29.3"
 
 ####################
 # Internal utilities
 ####################
 # yoke and stable_deref_trait enable us to have self-referential type: SelfBorrowedMetadataContainer
-yoke = { version = "0.8", features = ["derive"] }
-stable_deref_trait = "1.2"
+yoke = { version = "0.8.4", features = ["derive"] }
+stable_deref_trait = "1.2.1"
 # Easier error type creation, used in most of our errors.
 # Technically not part of public API, for similar reasons as async-trait:
 # we could manually do what this macro does.
-thiserror = "2.0.6"
+thiserror = "2.0.21"
 # Useful operations on iterators and Either type.
 itertools = "0.15.0"
 # Compression algorithms
-snap = "1.0"
-lz4_flex = "0.14.0"
+snap = "1.1.2"
+lz4_flex = "0.14.2"
 
 [dev-dependencies]
-criterion = "0.8"
+criterion = "0.8.2"

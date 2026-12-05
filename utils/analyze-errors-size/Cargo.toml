@@ -7,7 +7,7 @@ build = "build.rs"
 license = "MIT OR Apache-2.0"
 
 [build-dependencies]
-syn = { version = "3", features = ["full", "visit"] }
+syn = { version = "3.0.10", features = ["full", "visit"] }
 
 [dependencies]
 scylla = { path = "../../scylla" }

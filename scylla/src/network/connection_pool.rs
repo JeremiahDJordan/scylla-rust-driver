@@ -24,7 +24,7 @@ use futures::{
     future::{OptionFuture, RemoteHandle},
     stream::FuturesUnordered,
 };
-use rand::Rng;
+use rand::RngExt;
 use std::convert::TryInto;
 use std::num::NonZeroUsize;
 use std::panic::{RefUnwindSafe, UnwindSafe};

@@ -13,9 +13,9 @@ bench = false
 
 [dependencies]
 scylla = { path = "../scylla" }
-anyhow = "1.0.33"
-futures = "0.3.6"
-tokio = { version = "1.34", features = ["rt", "macros"] }
+anyhow = "1.0.105"
+futures = "0.3.34"
+tokio = { version = "1.54.1", features = ["rt", "macros"] }
 
 # The `gungraun` version must be kept in sync with the
 # `gungraun-runner` version installed in the benchmarks CI workflow,
