@@ -157,7 +157,7 @@ impl RequestSpan {
 
     pub(crate) fn record_raw_rows_fields(&self, raw_rows: &DeserializedMetadataAndRawRows) {
         self.span
-            .record("raw_result_size", raw_rows.metadata_and_rows_bytes_size());
+            .record("result_size", raw_rows.metadata_and_rows_bytes_size());
     }
 
     pub(crate) fn record_result_fields(&self, query_result: &QueryResult) {
