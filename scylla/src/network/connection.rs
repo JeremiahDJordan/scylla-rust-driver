@@ -57,16 +57,18 @@ use std::{
     cmp::Ordering,
     net::{Ipv4Addr, Ipv6Addr},
 };
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter, split};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::{Notify, mpsc};
 use tracing::{debug, error, trace, warn};
 use uuid::Uuid;
 
 mod stream_slots;
+mod transport;
 
 pub(crate) use stream_slots::MAX_IN_FLIGHT_REQUESTS;
 use stream_slots::{ResponseFuture, StreamSlots};
+use transport::SplitTransport;
 
 // FIXME: Make this constants configurable
 // The term "orphan" refers to stream ids, that were allocated for a {request, response} that no
@@ -105,6 +107,22 @@ pub enum WriteCoalescingDelay {
 /// The value only keeps the level that earlier versions of the driver used.
 /// It is not a decision that this level is the correct one for these statements.
 const INTERNAL_STATEMENT_CONSISTENCY: Consistency = Consistency::LocalQuorum;
+
+/// Aborts the task when dropped.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Capacity of a connection's read buffer.
+const READ_BUFFER_SIZE: usize = 64 * 1024;
+
+/// The writer writes once this many bytes of requests are queued, or when no
+/// more requests are waiting.
+const WRITE_BATCH_SIZE: usize = 64 * 1024;
 
 pub(crate) struct Connection {
     _worker_handle: RemoteHandle<()>,
@@ -565,7 +583,7 @@ impl Connection {
     }
 
     async fn new_with_transport(
-        stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        stream: impl SplitTransport,
         connect_address: SocketAddr,
         config: HostConnectionConfig,
         #[cfg(test)] socket: Option<socket2::Socket>,
@@ -1572,7 +1590,7 @@ impl Connection {
 
     async fn run_router(
         config: HostConnectionConfig,
-        stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        stream: impl SplitTransport,
         receiver: mpsc::Receiver<SerializedRequest>,
         error_sender: tokio::sync::oneshot::Sender<ConnectionError>,
         router_handle: Arc<RouterHandle>,
@@ -1580,7 +1598,7 @@ impl Connection {
     ) -> Result<RemoteHandle<()>, std::io::Error> {
         async fn spawn_router_and_get_handle(
             config: HostConnectionConfig,
-            stream: impl AsyncRead + AsyncWrite + Send + 'static,
+            stream: impl SplitTransport,
             receiver: mpsc::Receiver<SerializedRequest>,
             error_sender: tokio::sync::oneshot::Sender<ConnectionError>,
             router_handle: Arc<RouterHandle>,
@@ -1650,13 +1668,13 @@ impl Connection {
 
     async fn router(
         config: HostConnectionConfig,
-        stream: impl AsyncRead + AsyncWrite + Send,
+        stream: impl SplitTransport,
         mut receiver: mpsc::Receiver<SerializedRequest>,
         error_sender: tokio::sync::oneshot::Sender<ConnectionError>,
         router_handle: Arc<RouterHandle>,
         node_address: SocketAddr,
     ) {
-        let (read_half, write_half) = split(stream);
+        let (read_half, write_half) = stream.split_transport();
         let streams = &router_handle.streams;
 
         let write_coalescing_delay = config.write_coalescing_delay;
@@ -1668,37 +1686,58 @@ impl Connection {
             node_address,
         );
 
-        let r = Self::reader(
-            BufReader::with_capacity(8192, read_half),
-            streams,
-            config.event_sender.map(|(sender, _)| sender),
-            config.compression,
-        );
-        let w = Self::writer(
-            BufWriter::with_capacity(8192, write_half),
-            &mut receiver,
-            write_coalescing_delay,
-        );
-        let o = Self::orphaner(streams);
+        // The reader runs in its own task, so that reading responses and
+        // writing requests of one connection can run on different threads.
+        let mut reader = AbortOnDrop(tokio::task::spawn({
+            let router_handle = Arc::clone(&router_handle);
+            let event_sender = config.event_sender.map(|(sender, _)| sender);
+            let compression = config.compression;
+            async move {
+                Self::reader(
+                    BufReader::with_capacity(READ_BUFFER_SIZE, read_half),
+                    &router_handle.streams,
+                    event_sender,
+                    compression,
+                )
+                .await
+            }
+        }));
 
-        // Unlike `try_join!`, this gives each future its own waker, so a wakeup
-        // polls only the futures that were woken. Reads and writes then don't
-        // poll the idle timers of the orphaner and keepaliver.
-        let tasks: FuturesUnordered<BoxFuture<'_, Result<(), BrokenConnectionError>>> =
-            [r.boxed(), w.boxed(), o.boxed(), k.boxed()]
-                .into_iter()
-                .collect();
-        let result: Result<(), BrokenConnectionError> = tasks.try_collect().await;
+        let (result, reader_finished) = {
+            let w = Self::writer(write_half, &mut receiver, write_coalescing_delay);
+            let o = Self::orphaner(streams);
+            // Unlike `try_join!`, this gives each future its own waker, so a wakeup
+            // polls only the futures that were woken. Writes then don't poll the
+            // idle timers of the orphaner and keepaliver.
+            let tasks: FuturesUnordered<BoxFuture<'_, Result<(), BrokenConnectionError>>> =
+                [w.boxed(), o.boxed(), k.boxed()].into_iter().collect();
+            tokio::select! {
+                result = &mut reader.0 => match result {
+                    Ok(result) => (result, true),
+                    Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+                    // Cancelled when the runtime shuts down.
+                    Err(_) => (Ok(()), true),
+                },
+                result = tasks.try_collect::<()>() => (result, false),
+            }
+        };
 
         let error: BrokenConnectionError = match result {
             Ok(_) => return, // Connection was dropped, we can return
             Err(err) => err,
         };
 
+        // No more requests are accepted. The reader is stopped before failing the
+        // pending requests, so that it no longer completes them.
+        receiver.close();
+        if !reader_finished {
+            reader.0.abort();
+            let _ = (&mut reader.0).await;
+        }
+
         // Draining the closed channel waits for requests that reserved room in it.
         // After it, each request either failed to reserve room (and got an error),
         // or waits in its stream slot, and no more stream ids can be allocated.
-        receiver.close();
         while receiver.recv().await.is_some() {}
 
         // Respond to all pending requests with the error
@@ -1759,6 +1798,7 @@ impl Connection {
         request_receiver: &mut mpsc::Receiver<SerializedRequest>,
         write_coalescing_delay: Option<WriteCoalescingDelay>,
     ) -> Result<(), BrokenConnectionError> {
+        let mut buf: Vec<u8> = Vec::with_capacity(WRITE_BATCH_SIZE);
         // When the Connection object is dropped, the sender half
         // of the channel will be dropped, this task will return an error
         // and the whole worker will be stopped
@@ -1769,10 +1809,19 @@ impl Connection {
                 let req_data: &[u8] = req.get_data();
                 total_sent += req_data.len();
                 num_requests += 1;
-                write_half
-                    .write_all(req_data)
-                    .await
-                    .map_err(BrokenConnectionErrorKind::WriteError)?;
+                if buf.len() + req_data.len() > WRITE_BATCH_SIZE {
+                    Self::write_batch(&mut write_half, &mut buf).await?;
+                }
+                if req_data.len() >= WRITE_BATCH_SIZE {
+                    // Large requests skip the buffer.
+                    Self::write_all(&mut write_half, req_data).await?;
+                } else {
+                    buf.extend_from_slice(req_data);
+                    if buf.len() == WRITE_BATCH_SIZE {
+                        Self::write_batch(&mut write_half, &mut buf).await?;
+                    }
+                }
+                drop(req);
                 req = match request_receiver.try_recv() {
                     Ok(r) => r,
                     Err(_) => match write_coalescing_delay {
@@ -1798,12 +1847,37 @@ impl Connection {
                 }
             }
             trace!("Sending {} requests; {} bytes", num_requests, total_sent);
-            write_half
-                .flush()
-                .await
-                .map_err(BrokenConnectionErrorKind::WriteError)?;
+            Self::write_batch(&mut write_half, &mut buf).await?;
         }
 
+        Ok(())
+    }
+
+    /// Writes and clears `buf`, which holds whole frames.
+    async fn write_batch(
+        write_half: &mut (impl AsyncWrite + Unpin),
+        buf: &mut Vec<u8>,
+    ) -> Result<(), BrokenConnectionError> {
+        if !buf.is_empty() {
+            Self::write_all(write_half, buf).await?;
+            buf.clear();
+        }
+        Ok(())
+    }
+
+    async fn write_all(
+        write_half: &mut (impl AsyncWrite + Unpin),
+        data: &[u8],
+    ) -> Result<(), BrokenConnectionError> {
+        write_half
+            .write_all(data)
+            .await
+            .map_err(BrokenConnectionErrorKind::WriteError)?;
+        // TLS streams buffer internally; for TCP this is a no-op.
+        write_half
+            .flush()
+            .await
+            .map_err(BrokenConnectionErrorKind::WriteError)?;
         Ok(())
     }
 
@@ -2486,13 +2560,19 @@ mod tests {
     use tokio::task::JoinHandle;
     use tokio::time::Instant;
 
-    use super::{HostConnectionConfig, open_connection, options};
+    use super::{
+        Connection, HostConnectionConfig, WRITE_BATCH_SIZE, WriteCoalescingDelay, open_connection,
+        options,
+    };
     use crate::cluster::metadata::UntranslatedEndpoint;
     use crate::cluster::node::ResolvedContactPoint;
     use crate::errors::{
         ConnectionError, CqlResponseKind, DbError, NextPageError, NextRowError,
         RequestAttemptError, RequestError,
     };
+    use crate::frame::SerializedRequest;
+    use crate::frame::frame_errors::CqlRequestSerializationError;
+    use crate::frame::request::{self, SerializableRequest};
     use crate::frame::response::result::{ColumnSpec, ColumnType, NativeType, TableSpec};
     use crate::statement::prepared::PreparedStatement;
     use crate::statement::unprepared::Statement;
@@ -2500,8 +2580,10 @@ mod tests {
     use futures::{StreamExt, TryStreamExt};
     use std::collections::HashMap;
     use std::net::SocketAddr;
+    use std::num::NonZeroU64;
     use std::sync::Arc;
     use std::time::Duration;
+    use tokio::io::AsyncWrite;
     use uuid::Uuid;
 
     /// A fixture for tests of the fixed-connection paging path, i.e.
@@ -3603,5 +3685,91 @@ mod tests {
         // to be orphaned.
         let err = error_receiver.await.unwrap();
         assert_too_many_orphaned_streams_error(err);
+    }
+
+    /// A transport that records the size and address of each write.
+    #[derive(Default)]
+    struct RecordingWriter {
+        writes: Vec<(usize, usize)>,
+    }
+
+    impl AsyncWrite for RecordingWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            data: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.writes.push((data.len(), data.as_ptr() as usize));
+            std::task::Poll::Ready(Ok(data.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A request frame of `size` bytes (`serialize` gets the frame with its header).
+    fn frame_of_size(size: usize) -> SerializedRequest {
+        struct Body(usize);
+        impl SerializableRequest for Body {
+            const OPCODE: request::RequestOpcode = request::RequestOpcode::Query;
+            fn serialize(&self, out: &mut Vec<u8>) -> Result<(), CqlRequestSerializationError> {
+                out.resize(self.0, b'x');
+                Ok(())
+            }
+        }
+        SerializedRequest::make(&Body(size), None, false).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_write_batch_is_written_before_coalescing_delay() {
+        let (tx, mut rx) = mpsc::channel(2);
+        for _ in 0..2 {
+            tx.try_send(frame_of_size(WRITE_BATCH_SIZE / 2)).unwrap();
+        }
+        let mut writer = RecordingWriter::default();
+        let coalescing = Some(WriteCoalescingDelay::Milliseconds(
+            NonZeroU64::new(50).unwrap(),
+        ));
+        let writing = Connection::writer(&mut writer, &mut rx, coalescing);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), writing)
+                .await
+                .is_err()
+        );
+        let sizes: Vec<usize> = writer.writes.iter().map(|w| w.0).collect();
+        assert_eq!(sizes, [WRITE_BATCH_SIZE]);
+    }
+
+    #[tokio::test]
+    async fn large_requests_are_written_in_order_without_copying() {
+        let sizes = [30_000, 40_000, WRITE_BATCH_SIZE, WRITE_BATCH_SIZE + 1, 500];
+        let (tx, mut rx) = mpsc::channel(sizes.len());
+        let mut large = Vec::new();
+        for size in sizes {
+            let frame = frame_of_size(size);
+            if size >= WRITE_BATCH_SIZE {
+                large.push(frame.get_data().as_ptr() as usize);
+            }
+            tx.try_send(frame).unwrap();
+        }
+        drop(tx);
+        let mut writer = RecordingWriter::default();
+        Connection::writer(&mut writer, &mut rx, None)
+            .await
+            .unwrap();
+        let written: Vec<usize> = writer.writes.iter().map(|w| w.0).collect();
+        assert_eq!(written, sizes);
+        assert_eq!([writer.writes[2].1, writer.writes[3].1], large[..]);
     }
 }
