@@ -23,6 +23,7 @@ use frame_errors::{
 use tokio::io::{AsyncRead, AsyncReadExt};
 use uuid::Uuid;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -77,9 +78,33 @@ impl SerializedRequest {
 
         if let Some(compression) = compression {
             flags |= flag::COMPRESSION;
-            let body = req.to_bytes()?;
-            data = vec![0; HEADER_SIZE];
-            compress_append(&body, compression, &mut data)?;
+            data = COMPRESSION_SCRATCH.with_borrow_mut(|scratch| {
+                scratch.body.clear();
+                let result = req.serialize(&mut scratch.body).and_then(|()| {
+                    let body = &scratch.body;
+                    match compression {
+                        Compression::Lz4 => {
+                            let mut data = Vec::with_capacity(
+                                HEADER_SIZE
+                                    + size_of::<u32>()
+                                    + lz4_flex::block::get_maximum_output_size(body.len()),
+                            );
+                            data.resize(HEADER_SIZE, 0);
+                            lz4_compress_append(body, &mut scratch.lz4_table, &mut data);
+                            Ok(data)
+                        }
+                        Compression::Snappy => {
+                            let mut data = vec![0; HEADER_SIZE];
+                            compress_append(body, compression, &mut data)?;
+                            Ok(data)
+                        }
+                    }
+                });
+                // Don't keep the memory of an unusually large request.
+                scratch.body.clear();
+                scratch.body.shrink_to(SCRATCH_KEPT_CAPACITY);
+                result
+            })?;
         } else {
             let (min_body_size, max_body_size) = req.serialized_size_hint();
             data = Vec::with_capacity(HEADER_SIZE + min_body_size);
@@ -291,6 +316,45 @@ pub fn parse_response_body_extensions(
     })
 }
 
+/// Per-thread buffers for compressing request bodies, reused across requests.
+struct CompressionScratch {
+    body: Vec<u8>,
+    lz4_table: lz4_flex::block::CompressTable,
+}
+
+const SCRATCH_KEPT_CAPACITY: usize = 64 * 1024;
+
+thread_local! {
+    static COMPRESSION_SCRATCH: RefCell<CompressionScratch> = RefCell::new(CompressionScratch {
+        body: Vec::new(),
+        lz4_table: lz4_flex::block::CompressTable::default(),
+    });
+}
+
+/// Appends the v4 LZ4 encoding of `input` (its length, then the compressed
+/// block) to `out`, compressing in place with a reused hash table.
+fn lz4_compress_append(
+    input: &[u8],
+    table: &mut lz4_flex::block::CompressTable,
+    out: &mut Vec<u8>,
+) {
+    out.put_u32(input.len() as u32);
+    let start = out.len();
+    out.resize(
+        start + lz4_flex::block::get_maximum_output_size(input.len()),
+        0,
+    );
+    // lz4_flex switches a table to its larger variant for inputs of 65535 bytes
+    // or more. Those get a table of their own, so that the reused one stays small.
+    let len = if input.len() < u16::MAX as usize {
+        lz4_flex::block::compress_into_with_table(input, &mut out[start..], table)
+    } else {
+        lz4_flex::block::compress_into(input, &mut out[start..])
+    }
+    .expect("the output has the maximum compressed size");
+    out.truncate(start + len);
+}
+
 /// Compresses the request body using the specified compression algorithm,
 /// appending the compressed data to the provided output buffer.
 pub fn compress_append(
@@ -300,11 +364,9 @@ pub fn compress_append(
 ) -> Result<(), CqlRequestSerializationError> {
     match compression {
         Compression::Lz4 => {
-            let uncomp_len = uncomp_body.len() as u32;
-            let tmp = lz4_flex::compress(uncomp_body);
-            out.reserve_exact(std::mem::size_of::<u32>() + tmp.len());
-            out.put_u32(uncomp_len);
-            out.extend_from_slice(&tmp[..]);
+            COMPRESSION_SCRATCH.with_borrow_mut(|scratch| {
+                lz4_compress_append(uncomp_body, &mut scratch.lz4_table, out)
+            });
             Ok(())
         }
         Compression::Snappy => {
@@ -361,6 +423,54 @@ mod test {
 
         compress_append(uncomp_body, compression, &mut out).unwrap();
         assert_eq!(expect, out);
+    }
+
+    #[test]
+    fn test_lz4_compressed_request_round_trip() {
+        let query = request::Query {
+            contents: "abcd".repeat(1000).into(),
+            parameters: Default::default(),
+        };
+        let body = query.to_bytes().unwrap();
+        let frame = SerializedRequest::make(&query, Some(Compression::Lz4), false).unwrap();
+        let data = frame.get_data();
+        // The scratch buffer doesn't keep the memory of a large body.
+        let large = request::Query {
+            contents: "x".repeat(2 * SCRATCH_KEPT_CAPACITY).into(),
+            parameters: Default::default(),
+        };
+        SerializedRequest::make(&large, Some(Compression::Lz4), false).unwrap();
+        COMPRESSION_SCRATCH
+            .with_borrow(|scratch| assert!(scratch.body.capacity() <= SCRATCH_KEPT_CAPACITY));
+        assert_eq!(data[1] & flag::COMPRESSION, flag::COMPRESSION);
+        assert_eq!(
+            u32::from_be_bytes(data[5..9].try_into().unwrap()) as usize,
+            data.len() - HEADER_SIZE
+        );
+        assert_eq!(
+            decompress(&data[HEADER_SIZE..], Compression::Lz4).unwrap(),
+            body
+        );
+    }
+
+    #[test]
+    fn test_lz4_reused_table_stays_small() {
+        // Only 4-byte sequences repeat in `small`: lz4_flex's larger table hashes
+        // 5 bytes and would compress it differently.
+        let small: Vec<u8> = (b' '..=b'~')
+            .flat_map(|c| [b'a', b'b', b'c', b'd', c])
+            .collect();
+        let mut table = lz4_flex::block::CompressTable::default();
+        for input in [65534, 65535, 65536]
+            .map(|len| vec![b'x'; len])
+            .iter()
+            .chain([&small])
+        {
+            let mut out = Vec::new();
+            lz4_compress_append(input, &mut table, &mut out);
+            assert_eq!(out[4..], lz4_flex::compress(input));
+            assert!(matches!(table, lz4_flex::block::CompressTable::Small(_)));
+        }
     }
 
     #[test]
