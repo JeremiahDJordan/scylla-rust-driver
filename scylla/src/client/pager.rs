@@ -325,6 +325,8 @@ impl PagingExecutor {
                 self.speculative_policy.as_deref(),
             )),
             request_timeout: self.request_timeout,
+            // A pager can outlive its session, and with it the session's deadline sweeper.
+            request_deadlines: None,
             history_listener: self.history_listener.as_deref(),
             request_kind: RequestPaging::Automatic,
         };
@@ -561,6 +563,8 @@ impl SingleConnectionPagingExecutor {
             load_balancing_policy: &NoopLBP,
             metrics_and_speculative_policy: None,
             request_timeout: self.request_timeout,
+            // A pager can outlive its session, and with it the session's deadline sweeper.
+            request_deadlines: None,
             history_listener: None,
             request_kind: RequestPaging::Automatic,
         };

@@ -32,6 +32,7 @@ use tracing::trace;
 use tracing::trace_span;
 
 use crate::client::execution_profile::ExecutionProfileInner;
+use crate::client::request_deadlines::{Elapsed, RequestDeadlines, with_timeout};
 use crate::cluster::{ClusterState, NodeRef};
 use crate::errors::{ConnectionPoolError, RequestAttemptError, RequestError};
 use crate::frame::response::result::TableSpec;
@@ -138,6 +139,8 @@ pub(crate) struct RequestExecutionParams<'a> {
         Option<(&'a Arc<Metrics>, Option<&'a dyn SpeculativeExecutionPolicy>)>,
     /// Client-side request timeout, if any.
     pub(crate) request_timeout: Option<Duration>,
+    /// Tracks the request timeout; `None` makes it use a tokio timer.
+    pub(crate) request_deadlines: Option<&'a RequestDeadlines>,
     /// History listener, if any.
     pub(crate) history_listener: Option<&'a dyn HistoryListener>,
     /// Paged vs non-paged, for metrics.
@@ -150,6 +153,7 @@ impl<'a> RequestExecutionParams<'a> {
         statement_config: &'a StatementConfig,
         execution_profile: &'a ExecutionProfileInner,
         metrics: &'a Arc<Metrics>,
+        request_deadlines: &'a RequestDeadlines,
         request_kind: RequestPaging,
     ) -> Self {
         let is_idempotent = statement_config.is_idempotent;
@@ -181,6 +185,7 @@ impl<'a> RequestExecutionParams<'a> {
             load_balancing_policy,
             metrics_and_speculative_policy: Some((metrics, speculative_policy)),
             request_timeout,
+            request_deadlines: Some(request_deadlines),
             history_listener,
             request_kind,
         }
@@ -513,24 +518,25 @@ impl<'a, F> Request<'a, F> {
             }
         };
 
-        // Matched by reference, so that this future keeps a reference rather
-        // than the duration while waiting.
-        let result = match &self.params.request_timeout {
-            Some(timeout) => tokio::time::timeout(*timeout, runner).await.unwrap_or_else(
-                |_: tokio::time::error::Elapsed| {
-                    self.params.inc_request_timeouts();
+        let result = with_timeout(
+            self.params.request_deadlines,
+            self.params.request_timeout,
+            std::pin::pin!(runner),
+        )
+        .await
+        .unwrap_or_else(|_: Elapsed| {
+            self.params.inc_request_timeouts();
 
-                    let timeout_error = RequestError::RequestTimeout(*timeout);
-                    trace!(
-                        parent: self.span.span(),
-                        error = %timeout_error,
-                        "Request timed out"
-                    );
-                    Err(timeout_error)
-                },
-            ),
-            None => runner.await,
-        };
+            // `with_timeout` returns `Elapsed` only for a set timeout.
+            let timeout = self.params.request_timeout.unwrap_or_default();
+            let timeout_error = RequestError::RequestTimeout(timeout);
+            trace!(
+                parent: self.span.span(),
+                error = %timeout_error,
+                "Request timed out"
+            );
+            Err(timeout_error)
+        });
 
         if let Some((history_listener, request_id)) = history_listener_and_id {
             match &result {

@@ -13,6 +13,7 @@ use crate::client::execution::{
     NodeAttemptTarget, Request, RequestExecutionOutcome, RequestExecutionParams, RunRequestResult,
     choose_tablet_block_hint,
 };
+use crate::client::request_deadlines::RequestDeadlines;
 use crate::cluster::control_connection::MetadataRequestTimeouts;
 use crate::cluster::metadata::{
     PeriodicFetchMode, SchemaMetadataFetchLevel, SchemaMetadataFetchMode,
@@ -56,6 +57,7 @@ use crate::statement::prepared::{PartitionKeyError, PreparedStatement};
 use crate::statement::unprepared::Statement;
 use crate::statement::{Consistency, PageSize};
 use arc_swap::ArcSwapOption;
+use futures::future::RemoteHandle;
 use futures::future::join_all;
 use futures::future::try_join_all;
 use itertools::Itertools;
@@ -99,6 +101,8 @@ pub struct Session {
     default_execution_profile_handle: ExecutionProfileHandle,
     schema_agreement_interval: Duration,
     metrics: Arc<Metrics>,
+    request_deadlines: Arc<RequestDeadlines>,
+    _request_deadlines_sweeper: RemoteHandle<()>,
     schema_agreement_timeout: Duration,
     schema_agreement_automatic_waiting: bool,
     refresh_metadata_on_auto_schema_agreement: bool,
@@ -1341,6 +1345,7 @@ impl Session {
             &batch.config,
             &execution_profile,
             &self.metrics,
+            &self.request_deadlines,
             // Batch statements are always unpaged, because they can't contain SELECTs.
             RequestPaging::Unpaged,
         );
@@ -1515,6 +1520,7 @@ impl Session {
         };
 
         let metrics = Arc::new(Metrics::new());
+        let (request_deadlines, request_deadlines_sweeper) = RequestDeadlines::new();
 
         let host_listener = cfg_select! {
             all(scylla_unstable, feature = "unstable-host-listener") => config.host_listener,
@@ -1562,6 +1568,8 @@ impl Session {
             default_execution_profile_handle,
             schema_agreement_interval: config.schema_agreement_interval,
             metrics,
+            request_deadlines,
+            _request_deadlines_sweeper: request_deadlines_sweeper,
             schema_agreement_timeout: config.schema_agreement_timeout,
             schema_agreement_automatic_waiting: config.schema_agreement_automatic_waiting,
             refresh_metadata_on_auto_schema_agreement: config
@@ -1689,6 +1697,7 @@ impl Session {
             &statement.config,
             &execution_profile,
             &self.metrics,
+            &self.request_deadlines,
             request_paging,
         );
 
@@ -2120,6 +2129,7 @@ impl Session {
             &prepared.config,
             &execution_profile,
             &self.metrics,
+            &self.request_deadlines,
             request_paging,
         );
 
