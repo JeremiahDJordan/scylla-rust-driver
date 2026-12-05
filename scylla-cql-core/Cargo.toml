@@ -61,26 +61,26 @@ unstable-python-rs = []
 # used by macros.
 scylla-macros = { version = "=1.10.0", path = "../scylla-macros" }
 # FrameSlice and other parts of public API (impl SerializeValue for Bytes, BufMut in vint_encode)
-bytes = "1.0.1"
+bytes = "1.12.2"
 # CqlTimeuuid, ser/deser of CQL UUID
-uuid = "1.0"
+uuid = "1.29.3"
 # Easier error type creation (ValueOverflow).
-thiserror = "2.0.6"
+thiserror = "2.0.21"
 # Not optional, because it is also used by Display impl of CqlValue.
-chrono-04 = { package = "chrono", version = "0.4.32", default-features = false, features = [
+chrono-04 = { package = "chrono", version = "0.4.45", default-features = false, features = [
     "alloc",
 ] }
-num-bigint-03 = { package = "num-bigint", version = "0.3", optional = true }
-num-bigint-04 = { package = "num-bigint", version = "0.4", optional = true }
-bigdecimal-04 = { package = "bigdecimal", version = "0.4", optional = true }
-time-03 = { package = "time", version = "0.3", optional = true }
-secrecy-08 = { package = "secrecy", version = "0.8", optional = true }
-secrecy-10 = { package = "secrecy", version = "0.10", optional = true }
-serde = { version = "1.0", features = ["derive"], optional = true }
+num-bigint-03 = { package = "num-bigint", version = "0.3.3", optional = true }
+num-bigint-04 = { package = "num-bigint", version = "0.4.8", optional = true }
+bigdecimal-04 = { package = "bigdecimal", version = "0.4.11", optional = true }
+time-03 = { package = "time", version = "0.3.55", optional = true }
+secrecy-08 = { package = "secrecy", version = "0.8.0", optional = true }
+secrecy-10 = { package = "secrecy", version = "0.10.3", optional = true }
+serde = { version = "1.0.229", features = ["derive"], optional = true }
 
 [dev-dependencies]
 # Used to test serde impls of CQL value types against a real, self-describing format.
-serde_json = "1.0"
+serde_json = "1.0.154"
 # Used to test serde impls of the borrowed CQL value types: unlike JSON, postcard
 # is a binary format that can hand out borrowed byte slices to the deserializer.
-postcard = { version = "1.1", default-features = false, features = ["alloc"] }
+postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }

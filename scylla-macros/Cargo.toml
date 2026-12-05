@@ -16,10 +16,10 @@ proc-macro = true
 all-features = true
 
 [dependencies]
-darling = "0.24.0"
-syn = "3.0"
-quote = "1.0"
-proc-macro2 = "1.0"
+darling = "0.24.1"
+syn = "3.0.10"
+quote = "1.0.47"
+proc-macro2 = "1.0.107"
 
 [lints]
 workspace = true

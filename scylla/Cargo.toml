@@ -94,7 +94,7 @@ unstable-strong-consistency = []
 ###########################
 scylla-cql = { version = "=3.0.0", path = "../scylla-cql" }
 scylla-cql-core = { version = "=1.10.0", path = "../scylla-cql-core" }
-tokio = { version = "1.40", features = [
+tokio = { version = "1.54.1", features = [
     "net",
     "time",
     "io-util",
@@ -102,81 +102,81 @@ tokio = { version = "1.40", features = [
     "rt",
     "macros",
 ] }
-tracing = "0.1.36"
+tracing = "0.1.44"
 # Appears in various places of our public API.
-bytes = "1.10"
+bytes = "1.12.2"
 # Used for representing tracing ids and host ids.
-uuid = { version = "1.0", features = ["v4"] }
+uuid = { version = "1.29.3", features = ["v4"] }
 # Used in history module to represent times of events.
-chrono = { version = "0.4.32", default-features = false, features = ["clock"] }
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 # Stream trait is part of public API (in pager).
 # Stream and future combinators are used in many places in the crate.
-futures = "0.3.6"
+futures = "0.3.34"
 # Part of ReplicaSet::choose_filtered public API.
 # Used internally in some other places (mostly in LBP / routing).
-rand = "0.9.0"
+rand = "0.10.4"
 
 #####################
 # TLS implementations
 #####################
-openssl = { version = "0.10.70", optional = true }
+openssl = { version = "0.10.82", optional = true }
 # Not part of public API
-tokio-openssl = { version = "0.6.1", optional = true }
-rustls = { version = "0.23", optional = true }
+tokio-openssl = { version = "0.6.5", optional = true }
+rustls = { version = "0.23.48", optional = true }
 # Not part of public API
-tokio-rustls = { version = "0.26", optional = true }
+tokio-rustls = { version = "0.26.6", optional = true }
 
 ####################
 # Internal utilities
 ####################
 # Used in metrics.
-histogram = { version = "1", optional = true }
+histogram = { version = "1.6.5", optional = true }
 # Used by authentication and address translation public traits.
 # Technically not part of public API, since it just transforms the
 # trait code, which we could do without it.
-async-trait = "0.1.56"
+async-trait = "0.1.92"
 # Easier error type creation, used in most of our errors.
 # Technically not part of public API, for similar reasons as async-trait:
 # we could manually do what this macro does.
-thiserror = "2.0.6"
+thiserror = "2.0.21"
 # Used by CachingSession for its internal statement cache.
-dashmap = "6.0"
+dashmap = "6.2.1"
 # Required to set TCP keepalive on a socket.
 # Unfortunately, neither std nor tokio have this functionality yet,
 # so such workaround is required.
-socket2 = { version = "0.6.0", features = ["all"] }
+socket2 = { version = "0.6.5", features = ["all"] }
 # Useful operations on iterators.
 itertools = "0.15.0"
 # Used by DefaultPolicy to have reproducible randomness.
-rand_pcg = "0.9.0"
+rand_pcg = "0.10.3"
 # Used in execution profiles and ClusterState.
-arc-swap = "1.3.0"
+arc-swap = "1.9.5"
 # Used in tablets to have a hashmap queryable with borrowed key.
-hashbrown = "0.17"
+hashbrown = "0.17.2"
 # Used to avoid allocs when representing PK values / replica list.
-smallvec = "1.8.0"
+smallvec = "1.16.6"
 # Used to build the configuration report sent in STARTUP. That report is a JSON
 # document defined by an external cross-driver schema.
 # Not part of public API - the report types are all `pub(crate)`.
-serde = { version = "1.0.184", features = ["derive"] }
-serde_json = "1.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 
 [dev-dependencies]
-num-bigint-03 = { package = "num-bigint", version = "0.3" }
-num-bigint-04 = { package = "num-bigint", version = "0.4" }
-bigdecimal-04 = { package = "bigdecimal", version = "0.4" }
+num-bigint-03 = { package = "num-bigint", version = "0.3.3" }
+num-bigint-04 = { package = "num-bigint", version = "0.4.8" }
+bigdecimal-04 = { package = "bigdecimal", version = "0.4.11" }
 scylla-proxy = { version = "0.0.9", path = "../scylla-proxy" }
 scylla-ccm-bridge = { path = "../scylla-ccm-bridge", features = ["driver", "unstable-client-routes"] }
-criterion = "0.8"
-tokio = { version = "1.34", features = ["test-util", "process", "fs"] }
-tracing-subscriber = { version = "0.3.14", features = ["env-filter"] }
-rand_chacha = "0.9.0"
-time = "0.3"
-anyhow = "1.0.98"
-tempfile = "3.19"
-rcgen = "0.14"
-uuid = { version = "1.0", features = ["v1"] }
-env_logger = "0.11"
+criterion = "0.8.2"
+tokio = { version = "1.54.1", features = ["test-util", "process", "fs"] }
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+rand_chacha = "0.10.0"
+time = "0.3.55"
+anyhow = "1.0.105"
+tempfile = "3.27.0"
+rcgen = "0.14.11"
+uuid = { version = "1.29.3", features = ["v1"] }
+env_logger = "0.11.12"
 # Used by the TLS-inspecting proxy of the session ticket ccm test to classify
 # the handshakes it forwards.
 tls-parser = "0.12.2"
