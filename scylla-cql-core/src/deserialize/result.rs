@@ -6,14 +6,25 @@
 use super::row::{BuiltinDeserializationErrorKind, ColumnIterator, DeserializeRow, mk_deser_err};
 use super::{DeserializationError, FrameSlice, TypeCheckError};
 use crate::frame::response::result::ColumnSpec;
+use crate::frame::trie::{DecodedTrieIndex, TrieRowsStorage};
 use std::marker::PhantomData;
+
+#[derive(Debug)]
+enum RawRowIteratorSource<'frame> {
+    Frame(FrameSlice<'frame>),
+    Trie {
+        storage: &'frame TrieRowsStorage,
+        decoded: Option<Result<&'frame DecodedTrieIndex, String>>,
+        row_idx: usize,
+    },
+}
 
 /// Iterates over the whole result, returning raw rows.
 #[derive(Debug)]
 pub struct RawRowIterator<'frame, 'metadata> {
     specs: &'metadata [ColumnSpec<'metadata>],
     remaining: usize,
-    slice: FrameSlice<'frame>,
+    source: RawRowIteratorSource<'frame>,
 }
 
 impl<'frame, 'metadata> RawRowIterator<'frame, 'metadata> {
@@ -31,7 +42,24 @@ impl<'frame, 'metadata> RawRowIterator<'frame, 'metadata> {
         Self {
             specs,
             remaining,
-            slice,
+            source: RawRowIteratorSource::Frame(slice),
+        }
+    }
+
+    /// Creates a new iterator over raw rows backed by a `RESULT::TRIE_ROWS` payload.
+    #[inline]
+    pub fn new_trie(
+        specs: &'metadata [ColumnSpec<'metadata>],
+        storage: &'frame TrieRowsStorage,
+    ) -> Self {
+        Self {
+            specs,
+            remaining: storage.total_row_count,
+            source: RawRowIteratorSource::Trie {
+                storage,
+                decoded: None,
+                row_idx: 0,
+            },
         }
     }
 
@@ -56,22 +84,75 @@ impl<'frame, 'metadata> Iterator for RawRowIterator<'frame, 'metadata> {
     fn next(&mut self) -> Option<Self::Item> {
         self.remaining = self.remaining.checked_sub(1)?;
 
-        let iter = ColumnIterator::new(self.specs, self.slice);
+        match &mut self.source {
+            RawRowIteratorSource::Frame(slice) => {
+                let iter = ColumnIterator::new(self.specs, *slice);
 
-        // Skip the row here, manually
-        for (column_index, spec) in self.specs.iter().enumerate() {
-            if let Err(err) = self.slice.read_cql_bytes() {
-                return Some(Err(mk_deser_err::<Self>(
-                    BuiltinDeserializationErrorKind::RawColumnDeserializationFailed {
-                        column_index,
-                        column_name: spec.name().to_owned(),
-                        err: DeserializationError::new(err),
-                    },
-                )));
+                // Skip the row here, manually
+                for (column_index, spec) in self.specs.iter().enumerate() {
+                    if let Err(err) = slice.read_cql_bytes() {
+                        return Some(Err(mk_deser_err::<Self>(
+                            BuiltinDeserializationErrorKind::RawColumnDeserializationFailed {
+                                column_index,
+                                column_name: spec.name().to_owned(),
+                                err: DeserializationError::new(err),
+                            },
+                        )));
+                    }
+                }
+
+                Some(Ok(iter))
+            }
+            RawRowIteratorSource::Trie {
+                storage,
+                decoded,
+                row_idx,
+            } => {
+                let decoded_ref = decoded.get_or_insert_with(|| storage.ensure_decoded(self.specs));
+                match decoded_ref {
+                    Ok(idx) => {
+                        if *row_idx >= idx.row_count {
+                            return Some(Err(mk_deser_err::<Self>(
+                                BuiltinDeserializationErrorKind::RawColumnDeserializationFailed {
+                                    column_index: 0,
+                                    column_name: self
+                                        .specs
+                                        .first()
+                                        .map(|s| s.name().to_owned())
+                                        .unwrap_or_default(),
+                                    err: DeserializationError::new(std::io::Error::new(
+                                        std::io::ErrorKind::UnexpectedEof,
+                                        format!(
+                                            "TRIE_ROWS decoded {} rows, expected more",
+                                            idx.row_count
+                                        ),
+                                    )),
+                                },
+                            )));
+                        }
+                        let offset = *row_idx * idx.cols_per_row;
+                        *row_idx += 1;
+                        Some(Ok(ColumnIterator::new_trie(
+                            self.specs, storage, idx, offset,
+                        )))
+                    }
+                    Err(msg) => Some(Err(mk_deser_err::<Self>(
+                        BuiltinDeserializationErrorKind::RawColumnDeserializationFailed {
+                            column_index: 0,
+                            column_name: self
+                                .specs
+                                .first()
+                                .map(|s| s.name().to_owned())
+                                .unwrap_or_default(),
+                            err: DeserializationError::new(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                msg.clone(),
+                            )),
+                        },
+                    ))),
+                }
             }
         }
-
-        Some(Ok(iter))
     }
 
     #[inline]

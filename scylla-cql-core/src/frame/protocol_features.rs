@@ -17,6 +17,8 @@ pub const LWT_OPTIMIZATION_META_BIT_MASK_KEY: &str = "LWT_OPTIMIZATION_META_BIT_
 const TABLETS_ROUTING_V1_KEY: &str = "TABLETS_ROUTING_V1";
 const TABLETS_ROUTING_V2_KEY: &str = "TABLETS_ROUTING_V2_EXPERIMENTAL_V2";
 const SCYLLA_USE_METADATA_ID_KEY: &str = "SCYLLA_USE_METADATA_ID";
+const TRIE_FORMAT_KEY: &str = "TRIE_FORMAT";
+const TRIE_FORMAT_VERSION_1: &str = "1";
 
 /// Which protocol extensions are supported by the server.
 ///
@@ -59,6 +61,9 @@ pub struct ProtocolFeatures {
     /// Does the server supports sending metadata id (introduced in CQL v5) for CQL v4.
     pub scylla_metadata_id_supported: bool,
 
+    /// Whether the connection negotiated Cassandra CEP-57 `TRIE_FORMAT=1` (CQL v5+).
+    pub trie_format_supported: bool,
+
     /// The protocol version the connection uses.
     pub protocol_version: ProtocolVersion,
 }
@@ -76,6 +81,7 @@ impl ProtocolFeatures {
             tablets_v1_supported: Self::check_tablets_routing_v1_support(supported),
             tablets_v2_supported: Self::check_tablets_routing_v2_support(supported),
             scylla_metadata_id_supported: Self::check_scylla_metadata_id_support(supported),
+            trie_format_supported: Self::check_trie_format_support(supported),
             protocol_version: ProtocolVersion::V4,
         }
     }
@@ -107,6 +113,12 @@ impl ProtocolFeatures {
         supported.contains_key(SCYLLA_USE_METADATA_ID_KEY)
     }
 
+    fn check_trie_format_support(supported: &HashMap<String, Vec<String>>) -> bool {
+        supported
+            .get(TRIE_FORMAT_KEY)
+            .is_some_and(|vals| vals.iter().any(|v| v == TRIE_FORMAT_VERSION_1))
+    }
+
     // Looks up a field which starts with `key=` and returns the rest
     fn get_cql_extension_field<'a>(vals: &'a [String], key: &str) -> Option<&'a str> {
         vals.iter()
@@ -134,6 +146,13 @@ impl ProtocolFeatures {
 
         if self.scylla_metadata_id_supported {
             options.insert(Cow::Borrowed(SCYLLA_USE_METADATA_ID_KEY), Cow::Borrowed(""));
+        }
+
+        if self.trie_format_supported && self.protocol_version >= ProtocolVersion::V5 {
+            options.insert(
+                Cow::Borrowed(TRIE_FORMAT_KEY),
+                Cow::Borrowed(TRIE_FORMAT_VERSION_1),
+            );
         }
     }
 
@@ -209,5 +228,32 @@ mod tests {
     fn negotiates_no_tablets_routing_when_unsupported() {
         let features = ProtocolFeatures::parse_from_supported(&supported(&[]));
         assert!(startup_keys(&features).is_empty());
+    }
+
+    #[test]
+    fn negotiates_trie_format_only_on_v5_when_version_1_advertised() {
+        let mut map = HashMap::new();
+        map.insert(
+            TRIE_FORMAT_KEY.to_string(),
+            vec![TRIE_FORMAT_VERSION_1.to_string()],
+        );
+        let mut features = ProtocolFeatures::parse_from_supported(&map);
+        assert!(features.trie_format_supported);
+        // V4 must not emit TRIE_FORMAT in STARTUP.
+        features.protocol_version = ProtocolVersion::V4;
+        assert!(startup_keys(&features).is_empty());
+        // V5 emits TRIE_FORMAT=1.
+        features.protocol_version = ProtocolVersion::V5;
+        let mut opts = HashMap::new();
+        features.add_startup_options(&mut opts);
+        assert_eq!(
+            opts.get(&Cow::Borrowed(TRIE_FORMAT_KEY)),
+            Some(&Cow::Borrowed(TRIE_FORMAT_VERSION_1))
+        );
+
+        let mut unsupported_ver = HashMap::new();
+        unsupported_ver.insert(TRIE_FORMAT_KEY.to_string(), vec!["2".to_string()]);
+        let features_v2 = ProtocolFeatures::parse_from_supported(&unsupported_ver);
+        assert!(!features_v2.trie_format_supported);
     }
 }

@@ -68,6 +68,17 @@ impl<'frame> FrameSlice<'frame> {
         }
     }
 
+    #[inline]
+    pub(crate) fn new_subslice(
+        original_frame: &'frame Bytes,
+        frame_subslice: &'frame [u8],
+    ) -> Self {
+        Self {
+            frame_subslice,
+            original_frame,
+        }
+    }
+
     /// Creates an empty FrameSlice.
     #[inline]
     pub fn new_empty() -> Self {
