@@ -182,27 +182,6 @@ pub enum StartupSerializationError {
     OptionsSerialization(TryFromIntError),
 }
 
-/// An error type returned when serialization of TRIE_MUTATION request fails.
-#[non_exhaustive]
-#[derive(Error, Debug, Clone)]
-pub enum TrieMutationSerializationError {
-    /// Failed to serialize statement id or entry payload.
-    #[error("Malformed TRIE_MUTATION field: {0}")]
-    FieldSerialization(TryFromIntError),
-    /// TRIE_MUTATION requires protocol version v5 or higher.
-    #[error("TRIE_MUTATION requires CQL protocol v5 or higher")]
-    UnsupportedProtocolVersion,
-    /// TRIE_MUTATION requires 1..=65535 entries.
-    #[error("Invalid TRIE_MUTATION entry count: {0} (must be 1..=65535)")]
-    InvalidEntryCount(usize),
-    /// TRIE_MUTATION flags do not match the provided optional fields.
-    #[error("TRIE_MUTATION flags require corresponding optional fields to be set")]
-    InconsistentFlags,
-    /// TRIE_MUTATION entry payload must be non-empty.
-    #[error("TRIE_MUTATION entry payload must be non-empty")]
-    EmptyPayload,
-}
-
 /// An error returned by `parse_response_body_extensions`.
 ///
 /// It represents an error that occurred during deserialization of
@@ -337,10 +316,6 @@ pub enum CqlRequestSerializationError {
     /// Failed to serialize QUERY request.
     #[error("Failed to serialize QUERY request: {0}")]
     QuerySerialization(#[from] QuerySerializationError),
-
-    /// Failed to serialize TRIE_MUTATION request.
-    #[error("Failed to serialize TRIE_MUTATION request: {0}")]
-    TrieMutationSerialization(#[from] TrieMutationSerializationError),
 
     /// Request body compression failed.
     #[error("Snap compression error: {0}")]
@@ -560,8 +535,6 @@ pub enum PreparedParseError {
     PreparedMetadataParseError(PreparedMetadataParseError),
     #[error("Non-zero paging state in result metadata: {0:?}")]
     NonZeroPagingState(Arc<[u8]>),
-    #[error("Failed to parse TRIE_WRITE_TEMPLATE in PREPARED response: {0}")]
-    TrieWriteTemplateParseError(String),
 }
 
 /// An error that occurred during initial deserialization of

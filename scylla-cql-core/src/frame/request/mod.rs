@@ -55,9 +55,6 @@ pub enum CqlRequestKind {
     /// Register this connection to receive some types of events.
     /// The response to a REGISTER message will be a READY message.
     Register,
-
-    /// Submits one or more pre-encoded trie partition updates (CEP-57 `TRIE_MUTATION`, opcode 17).
-    TrieMutation,
 }
 
 impl std::fmt::Display for CqlRequestKind {
@@ -71,7 +68,6 @@ impl std::fmt::Display for CqlRequestKind {
             CqlRequestKind::Execute => "EXECUTE",
             CqlRequestKind::Batch => "BATCH",
             CqlRequestKind::Register => "REGISTER",
-            CqlRequestKind::TrieMutation => "TRIE_MUTATION",
         };
 
         f.write_str(kind_str)

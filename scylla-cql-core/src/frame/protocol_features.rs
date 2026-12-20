@@ -19,7 +19,6 @@ const TABLETS_ROUTING_V2_KEY: &str = "TABLETS_ROUTING_V2_EXPERIMENTAL_V2";
 const SCYLLA_USE_METADATA_ID_KEY: &str = "SCYLLA_USE_METADATA_ID";
 const TRIE_FORMAT_KEY: &str = "TRIE_FORMAT";
 const TRIE_FORMAT_VERSION_1: &str = "1";
-const TRIE_FORMAT_VERSION_2: &str = "2";
 
 /// Which protocol extensions are supported by the server.
 ///
@@ -62,10 +61,9 @@ pub struct ProtocolFeatures {
     /// Does the server supports sending metadata id (introduced in CQL v5) for CQL v4.
     pub scylla_metadata_id_supported: bool,
 
-    /// The Cassandra CEP-57 `TRIE_FORMAT` version the connection negotiated (CQL v5+):
-    /// 0 when not negotiated, 1 for PK-ordered `TRIE_ROWS`, 2 when `TRIE_ROWS` may also
-    /// carry a row order.
-    pub trie_format_version: u8,
+    /// Whether the server supports Cassandra CEP-57 `TRIE_FORMAT=1` (`TRIE_ROWS` results).
+    /// Negotiated only on CQL v5+.
+    pub trie_format_enabled: bool,
 
     /// The protocol version the connection uses.
     pub protocol_version: ProtocolVersion,
@@ -84,7 +82,7 @@ impl ProtocolFeatures {
             tablets_v1_supported: Self::check_tablets_routing_v1_support(supported),
             tablets_v2_supported: Self::check_tablets_routing_v2_support(supported),
             scylla_metadata_id_supported: Self::check_scylla_metadata_id_support(supported),
-            trie_format_version: Self::parse_trie_format_version(supported),
+            trie_format_enabled: Self::check_trie_format_support(supported),
             protocol_version: ProtocolVersion::V4,
         }
     }
@@ -116,27 +114,15 @@ impl ProtocolFeatures {
         supported.contains_key(SCYLLA_USE_METADATA_ID_KEY)
     }
 
-    fn parse_trie_format_version(supported: &HashMap<String, Vec<String>>) -> u8 {
-        let Some(vals) = supported.get(TRIE_FORMAT_KEY) else {
-            return 0;
-        };
-        if vals.iter().any(|v| v == TRIE_FORMAT_VERSION_2) {
-            2
-        } else if vals.iter().any(|v| v == TRIE_FORMAT_VERSION_1) {
-            1
-        } else {
-            0
-        }
+    fn check_trie_format_support(supported: &HashMap<String, Vec<String>>) -> bool {
+        supported
+            .get(TRIE_FORMAT_KEY)
+            .is_some_and(|vals| vals.iter().any(|v| v == TRIE_FORMAT_VERSION_1))
     }
 
-    /// Whether `TRIE_FORMAT` (any version) was negotiated.
+    /// Whether `TRIE_FORMAT=1` was negotiated.
     pub fn is_trie_format_enabled(&self) -> bool {
-        self.protocol_version >= ProtocolVersion::V5 && self.trie_format_version >= 1
-    }
-
-    /// Whether `TRIE_ROWS` segments may carry a row order (`TRIE_FORMAT=2`).
-    pub fn supports_ordered_trie_rows(&self) -> bool {
-        self.protocol_version >= ProtocolVersion::V5 && self.trie_format_version >= 2
+        self.protocol_version >= ProtocolVersion::V5 && self.trie_format_enabled
     }
 
     // Looks up a field which starts with `key=` and returns the rest
@@ -168,15 +154,11 @@ impl ProtocolFeatures {
             options.insert(Cow::Borrowed(SCYLLA_USE_METADATA_ID_KEY), Cow::Borrowed(""));
         }
 
-        if self.protocol_version >= ProtocolVersion::V5 {
-            let version = match self.trie_format_version {
-                0 => None,
-                1 => Some(TRIE_FORMAT_VERSION_1),
-                _ => Some(TRIE_FORMAT_VERSION_2),
-            };
-            if let Some(version) = version {
-                options.insert(Cow::Borrowed(TRIE_FORMAT_KEY), Cow::Borrowed(version));
-            }
+        if self.is_trie_format_enabled() {
+            options.insert(
+                Cow::Borrowed(TRIE_FORMAT_KEY),
+                Cow::Borrowed(TRIE_FORMAT_VERSION_1),
+            );
         }
     }
 
@@ -254,7 +236,7 @@ mod tests {
         assert!(startup_keys(&features).is_empty());
     }
 
-    fn trie_format_startup_value(versions: Option<&[&str]>) -> (u8, Option<String>) {
+    fn trie_format_startup_value(versions: Option<&[&str]>) -> (bool, Option<String>) {
         let mut map = HashMap::new();
         if let Some(versions) = versions {
             map.insert(
@@ -267,27 +249,19 @@ mod tests {
         let mut opts = HashMap::new();
         features.add_startup_options(&mut opts);
         (
-            features.trie_format_version,
+            features.is_trie_format_enabled(),
             opts.get(TRIE_FORMAT_KEY).map(|v| v.to_string()),
         )
     }
 
     #[test]
-    fn negotiates_highest_advertised_trie_format() {
-        assert_eq!(
-            trie_format_startup_value(Some(&["1", "2"])),
-            (2, Some("2".to_string()))
-        );
-        assert_eq!(
-            trie_format_startup_value(Some(&["2"])),
-            (2, Some("2".to_string()))
-        );
-        assert_eq!(
-            trie_format_startup_value(Some(&["1"])),
-            (1, Some("1".to_string()))
-        );
-        assert_eq!(trie_format_startup_value(Some(&["3"])), (0, None));
-        assert_eq!(trie_format_startup_value(None), (0, None));
+    fn negotiates_trie_format_1_only_when_advertised() {
+        let one = Some("1".to_string());
+        assert_eq!(trie_format_startup_value(Some(&["1"])), (true, one.clone()));
+        assert_eq!(trie_format_startup_value(Some(&["1", "2"])), (true, one));
+        assert_eq!(trie_format_startup_value(Some(&["2"])), (false, None));
+        assert_eq!(trie_format_startup_value(Some(&[])), (false, None));
+        assert_eq!(trie_format_startup_value(None), (false, None));
     }
 
     #[test]
@@ -295,15 +269,11 @@ mod tests {
         let mut map = HashMap::new();
         map.insert(
             TRIE_FORMAT_KEY.to_string(),
-            vec![
-                TRIE_FORMAT_VERSION_1.to_string(),
-                TRIE_FORMAT_VERSION_2.to_string(),
-            ],
+            vec![TRIE_FORMAT_VERSION_1.to_string()],
         );
         let mut features = ProtocolFeatures::parse_from_supported(&map);
         features.protocol_version = ProtocolVersion::V4;
         assert!(startup_keys(&features).is_empty());
         assert!(!features.is_trie_format_enabled());
-        assert!(!features.supports_ordered_trie_rows());
     }
 }

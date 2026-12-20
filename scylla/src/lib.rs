@@ -128,7 +128,7 @@ pub mod frame {
 
     pub(crate) use scylla_cql::frame::{
         FrameParams, SerializedRequest, flag, parse_response_body_extensions, read_response_frame,
-        request, segment, server_event_type, trie,
+        request, segment, server_event_type,
     };
     pub use scylla_cql_core::frame::frame_errors;
     pub use scylla_cql_core::frame::protocol_features;

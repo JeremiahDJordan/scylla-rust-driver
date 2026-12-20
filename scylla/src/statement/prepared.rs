@@ -4,7 +4,6 @@
 use crate::frame::response::result::{
     ColumnSpec, DeserializedMetadataAndRawRows, PartitionKeyIndex, ResultMetadata, TableSpec,
 };
-use crate::frame::trie::TrieWriteTemplate;
 use crate::frame::types::RawValue;
 use crate::serialize::SerializationError;
 use crate::serialize::row::{RowSerializationContext, SerializeRow, SerializedValues};
@@ -99,7 +98,6 @@ impl RawPreparedStatement<'_> {
             is_lwt,
             prepared_response.prepared_metadata,
             Arc::new(prepared_response.result_metadata),
-            prepared_response.trie_write_template,
             statement.contents.clone(),
             statement.get_validated_page_size(),
             statement.config.clone(),
@@ -224,7 +222,6 @@ struct PreparedStatementSharedData {
     table_spec: Option<Arc<TableSpec<'static>>>,
     initial_result_metadata: Arc<ResultMetadata<'static>>,
     current_result_metadata: ArcSwap<ResultMetadata<'static>>,
-    trie_write_template: ArcSwap<Option<Arc<TrieWriteTemplate>>>,
     statement: String,
     is_confirmed_lwt: bool,
 }
@@ -255,13 +252,11 @@ impl ColumnSpecsGuard {
 }
 
 impl PreparedStatement {
-    #[expect(clippy::too_many_arguments)]
     fn new(
         id: Bytes,
         is_lwt: bool,
         metadata: PreparedMetadata,
         result_metadata: Arc<ResultMetadata<'static>>,
-        trie_write_template: Option<Arc<TrieWriteTemplate>>,
         statement: String,
         page_size: PageSize,
         config: StatementConfig,
@@ -277,7 +272,6 @@ impl PreparedStatement {
                 table_spec,
                 initial_result_metadata: Arc::clone(&result_metadata),
                 current_result_metadata: ArcSwap::from(result_metadata),
-                trie_write_template: ArcSwap::from_pointee(trie_write_template),
                 statement,
                 is_confirmed_lwt: is_lwt,
             }),
@@ -286,14 +280,6 @@ impl PreparedStatement {
             partitioner_name: Default::default(),
             config,
         }
-    }
-
-    pub(crate) fn get_trie_write_template(&self) -> Option<Arc<TrieWriteTemplate>> {
-        self.shared.trie_write_template.load_full().as_ref().clone()
-    }
-
-    pub(crate) fn update_trie_write_template(&self, template: Option<Arc<TrieWriteTemplate>>) {
-        self.shared.trie_write_template.store(Arc::new(template));
     }
 
     /// Retrieves the ID of this prepared statement.
@@ -610,7 +596,8 @@ impl PreparedStatement {
     }
 
     /// Updates the current result metadata from a ROWS response to an EXECUTE
-    /// of this statement, when the server reported new metadata.
+    /// of this statement, when the server reported new metadata, or sent the
+    /// TRIE_ROWS layout the current metadata lacks.
     pub(crate) fn update_result_metadata_from_rows(&self, rows: &DeserializedMetadataAndRawRows) {
         // Metadata the request was sent with is no news, and may be older than the
         // current metadata if another execution updated it meanwhile.
@@ -630,9 +617,18 @@ impl PreparedStatement {
         // In this case id will be the same, but there will be some columns.
         let same_id_but_non_empty =
             (!updated_id) && current_metadata.col_count() == 0 && new_metadata.col_count() != 0;
+        // Without a cached layout, EXECUTE sends an empty id too, so that the server
+        // resends id, metadata and layout. Responses that skip metadata need the layout.
+        let trie_layout = rows.trie_rows().map(|trie| Arc::clone(&trie.layout));
+        let new_trie_layout = trie_layout.is_some() && current_metadata.trie_layout().is_none();
 
-        if updated_id || same_id_but_non_empty {
-            self.update_current_result_metadata(Arc::new(new_metadata.clone().into_owned()));
+        if updated_id || same_id_but_non_empty || new_trie_layout {
+            self.update_current_result_metadata(Arc::new(
+                new_metadata
+                    .clone()
+                    .into_owned()
+                    .with_trie_layout(trie_layout),
+            ));
         }
     }
 
@@ -1034,7 +1030,6 @@ mod tests {
             false,
             meta,
             std::sync::Arc::new(result_metadata),
-            None,
             "SELECT * FROM test".to_string(),
             crate::statement::PageSize::new(100).unwrap(),
             Default::default(),
@@ -1068,7 +1063,6 @@ mod tests {
             false,
             make_meta([], []),
             Arc::new(new),
-            None,
             String::new(),
             PageSize::default(),
             StatementConfig::default(),

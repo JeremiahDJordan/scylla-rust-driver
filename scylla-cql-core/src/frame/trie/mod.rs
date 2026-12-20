@@ -1,34 +1,26 @@
-//! CEP-57 Stage B3 trie native protocol codec, OSS50 byte-comparable codec, on-disk trie cursor
-//! and writer, zero-copy `TRIE_ROWS` decoder, and `TRIE_MUTATION` encoder.
+//! CEP-57 trie native protocol (`TRIE_FORMAT=1`): OSS50 byte-comparable codec, on-disk trie
+//! cursor and writer, and zero-copy `TRIE_ROWS` decoder.
 
 pub mod byte_comparable;
 pub mod on_disk_trie;
 pub mod vint;
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
-use uuid::Uuid;
 
 use crate::frame::response::result::{ColumnSpec, ColumnType};
 
 use self::byte_comparable::{
     ClusteringComponent, EXCLUDED, Peekable, decode_cell_path, decode_clustering,
-    decode_decorated_key_raw_pk, decode_unsigned_varint, encode_cell_path, encode_clustering,
-    encode_unsigned_varint, pack_partition_key, unpack_partition_key,
+    decode_decorated_key_raw_pk, decode_unsigned_varint, unpack_partition_key,
 };
-use self::on_disk_trie::{OnDiskTrieCursor, TrieWriteEntry, write_deletion_aware_trie};
-use self::vint::{
-    DELETION_TIME_EPOCH, EncodingStats, TIMESTAMP_EPOCH, TTL_EPOCH, read_unsigned_vint,
-    write_unsigned_vint, write_unsigned_vint_u32,
-};
+use self::on_disk_trie::OnDiskTrieCursor;
+use self::vint::read_unsigned_vint;
 
 pub const TRIE_FORMAT_OPTION: &str = "TRIE_FORMAT";
 pub const TRIE_FORMAT_VERSION_1: &str = "1";
-
-pub const LAYOUT_VERSION_1: u8 = 1;
-pub const TEMPLATE_VERSION_1: u8 = 1;
 
 pub const SOURCE_PK_COMP: u8 = 0;
 pub const SOURCE_CK_COMP: u8 = 1;
@@ -47,26 +39,17 @@ pub const SEGMENT_FLAG_SINGLE_PARTITION: u8 = 1 << 0;
 pub const SEGMENT_FLAG_REVERSED: u8 = 1 << 1;
 pub const SEGMENT_FLAG_HAS_STATIC_ROW: u8 = 1 << 2;
 pub const SEGMENT_FLAG_HAS_ROW_ORDER: u8 = 1 << 3;
+pub const SEGMENT_FLAG_HAS_COLUMN_REMAP: u8 = 1 << 4;
 pub const SEGMENT_FLAGS_KNOWN: u8 = SEGMENT_FLAG_SINGLE_PARTITION
     | SEGMENT_FLAG_REVERSED
     | SEGMENT_FLAG_HAS_STATIC_ROW
-    | SEGMENT_FLAG_HAS_ROW_ORDER;
-
-pub const TEMPLATE_KIND_INSERT: u8 = 0;
-pub const TEMPLATE_KIND_UPDATE: u8 = 1;
-pub const TEMPLATE_KIND_DELETE: u8 = 2;
-
-pub const PREPARED_FLAG_HAS_TRIE_WRITE_TEMPLATE: i32 = 0x10;
-
-pub const TRIE_MUTATION_FLAG_HAS_CLIENT_TIMESTAMP: i32 = 1 << 0;
-pub const TRIE_MUTATION_FLAG_HAS_NOW_IN_SEC: i32 = 1 << 1;
-pub const TRIE_MUTATION_FLAG_HAS_SERIAL_CONSISTENCY: i32 = 1 << 2;
-pub const TRIE_MUTATION_FLAG_LOGGED_BATCH: i32 = 1 << 3;
+    | SEGMENT_FLAG_HAS_ROW_ORDER
+    | SEGMENT_FLAG_HAS_COLUMN_REMAP;
 
 const TYPE_LIVENESS: u8 = 4;
+#[cfg(test)]
 const TYPE_COMPLEX_MARKER: u8 = 5;
 const TYPE_PARTITION_MARKER: u8 = 6;
-const TYPE_TRIE_TOMBSTONE_MARKER: u8 = 7;
 const TYPE_EMPTY_LIVENESS: u8 = 8;
 const TYPE_CELL: u8 = 9;
 const TYPE_PARTITION_DATA: u8 = 10;
@@ -74,26 +57,38 @@ const TYPE_PARTITION_DATA: u8 = 10;
 const CELL_IS_DELETED: u8 = 0x01;
 const CELL_IS_EXPIRING: u8 = 0x02;
 
-const IS_EMPTY_FLAG: u8 = 0x01;
-const KIND_PARTITION: u8 = 0;
-const KIND_ROW: u8 = 2;
-const KIND_COLUMN: u8 = 3;
-
 type ComplexCellsMap = HashMap<usize, Vec<(Vec<u8>, (usize, usize))>>;
-type DecodedComplexElems<'a> = Vec<(Vec<u8>, &'a [u8])>;
-pub type EncodedPartitionUpdate = (Vec<u8>, Vec<u8>, bool, Option<i64>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectionSlot {
     pub source_kind: u8,
+    /// Component position for `SOURCE_PK_COMP` and `SOURCE_CK_COMP`; 0 for static and regular slots.
     pub index: usize,
     pub complex_kind: u8,
     pub cell_path_type: Option<ColumnType<'static>>,
 }
 
+impl ProjectionSlot {
+    #[inline]
+    pub fn is_key_component(&self) -> bool {
+        self.source_kind == SOURCE_PK_COMP || self.source_kind == SOURCE_CK_COMP
+    }
+
+    #[inline]
+    pub fn is_static(&self) -> bool {
+        self.source_kind == SOURCE_STATIC_SIMPLE || self.source_kind == SOURCE_STATIC_COMPLEX
+    }
+
+    #[inline]
+    pub fn is_regular(&self) -> bool {
+        self.source_kind == SOURCE_REGULAR_SIMPLE || self.source_kind == SOURCE_REGULAR_COMPLEX
+    }
+}
+
+/// Table and projection layout of a `TRIE_ROWS` result, sent with its result metadata and
+/// cached with it on the prepared statement for `SKIP_METADATA` executions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrieLayoutDescriptor {
-    pub layout_version: u8,
     pub partitioner_id: u8,
     pub partition_key_types: Vec<ColumnType<'static>>,
     pub clustering_components: Vec<ClusteringComponent>,
@@ -105,10 +100,13 @@ pub struct TrieSegment {
     pub segment_flags: u8,
     pub segment_row_count: usize,
     pub single_partition_key: Option<Bytes>,
-    pub encoding_stats: EncodingStats,
-    pub static_trie_to_layout: HashMap<usize, usize>,
-    pub regular_trie_to_layout: HashMap<usize, usize>,
-    pub live_trie_root_pos: usize,
+    /// `(trieColId, resultSlot)` pairs of the static columns, set with `SEGMENT_FLAG_HAS_COLUMN_REMAP`.
+    /// Without it the `j`-th static slot of the layout reads static trie column `j`.
+    pub static_column_map: Vec<(usize, usize)>,
+    /// `(trieColId, resultSlot)` pairs of the regular columns, set with `SEGMENT_FLAG_HAS_COLUMN_REMAP`.
+    /// Without it the `j`-th regular slot of the layout reads regular trie column `j`.
+    pub regular_column_map: Vec<(usize, usize)>,
+    /// The live trie, whose root node ends the buffer.
     pub live_trie_bytes: Bytes,
     /// Result order of the segment's rows (`SEGMENT_FLAG_HAS_ROW_ORDER`): `row_order[i]` is
     /// the index, in trie (primary key) order, of the i-th row returned.
@@ -130,6 +128,11 @@ impl TrieSegment {
     pub fn has_static_row(&self) -> bool {
         (self.segment_flags & SEGMENT_FLAG_HAS_STATIC_ROW) != 0
     }
+
+    #[inline]
+    pub fn has_column_remap(&self) -> bool {
+        (self.segment_flags & SEGMENT_FLAG_HAS_COLUMN_REMAP) != 0
+    }
 }
 
 /// Reference to one decoded cell value in a `TRIE_ROWS` response.
@@ -150,22 +153,22 @@ pub struct DecodedTrieIndex {
     pub row_count: usize,
 }
 
-/// Owned backing storage for a `RESULT::TRIE_ROWS (6)` response.
+/// Owned backing storage for a `RESULT::TRIE_ROWS (0x40)` response.
 #[derive(Debug)]
 pub struct TrieRowsStorage {
-    pub layout: TrieLayoutDescriptor,
+    pub layout: Arc<TrieLayoutDescriptor>,
     pub segments: Vec<TrieSegment>,
     pub total_row_count: usize,
     decoded: OnceLock<Result<DecodedTrieIndex, String>>,
 }
 
 impl TrieRowsStorage {
-    pub fn new(layout: TrieLayoutDescriptor, segments: Vec<TrieSegment>) -> Self {
+    pub fn new(layout: Arc<TrieLayoutDescriptor>, segments: Vec<TrieSegment>) -> Self {
         Self::try_new(layout, segments).expect("TrieRowsStorage total row count overflow")
     }
 
     pub fn try_new(
-        layout: TrieLayoutDescriptor,
+        layout: Arc<TrieLayoutDescriptor>,
         segments: Vec<TrieSegment>,
     ) -> Result<Self, String> {
         let mut total_row_count = 0usize;
@@ -289,17 +292,10 @@ fn decode_all_segments(
                 "REVERSED flag is not supported on multi-partition TRIE_ROWS segments".to_string(),
             );
         }
-        if seg.live_trie_root_pos > seg.live_trie_bytes.len() {
-            return Err(format!(
-                "Out-of-bounds liveTrieRootPos {} for length {}",
-                seg.live_trie_root_pos,
-                seg.live_trie_bytes.len()
-            ));
-        }
         if seg.segment_row_count == 0 {
             return Err("TRIE_ROWS segment must contain at least one row".to_string());
         }
-        if seg.live_trie_bytes.is_empty() || seg.live_trie_root_pos == 0 {
+        if seg.live_trie_bytes.is_empty() {
             return Err(format!(
                 "TRIE_ROWS segment declares {} rows but has empty liveTrieBytes",
                 seg.segment_row_count
@@ -362,6 +358,73 @@ fn apply_row_order(
     Ok(())
 }
 
+/// The trie columns a segment's projection slots read.
+struct SegmentColumns<'l> {
+    /// Trie column id read by each projection slot, `None` for key slots and unmapped slots.
+    slot_trie_col: Vec<Option<usize>>,
+    /// Mapped static trie column ids, with the cell path type of complex columns.
+    static_cols: HashMap<usize, Option<&'l ColumnType<'static>>>,
+    /// Mapped regular trie column ids, with the cell path type of complex columns.
+    regular_cols: HashMap<usize, Option<&'l ColumnType<'static>>>,
+}
+
+impl<'l> SegmentColumns<'l> {
+    fn bind(layout: &'l TrieLayoutDescriptor, seg: &TrieSegment) -> Result<Self, String> {
+        let slots = &layout.projection_slots;
+        let mut slot_trie_col = vec![None; slots.len()];
+        if seg.has_column_remap() {
+            for (map, is_static) in [
+                (&seg.static_column_map, true),
+                (&seg.regular_column_map, false),
+            ] {
+                for &(trie_col, slot_idx) in map {
+                    let slot = slots.get(slot_idx).ok_or_else(|| {
+                        format!("TRIE_ROWS column remap slot {slot_idx} out of range")
+                    })?;
+                    if (is_static && !slot.is_static()) || (!is_static && !slot.is_regular()) {
+                        return Err(format!(
+                            "TRIE_ROWS {} column remap targets slot {slot_idx} of source kind {}",
+                            if is_static { "static" } else { "regular" },
+                            slot.source_kind
+                        ));
+                    }
+                    slot_trie_col[slot_idx] = Some(trie_col);
+                }
+            }
+        } else {
+            let (mut static_ordinal, mut regular_ordinal) = (0, 0);
+            for (slot, trie_col) in slots.iter().zip(slot_trie_col.iter_mut()) {
+                if slot.is_static() {
+                    *trie_col = Some(static_ordinal);
+                    static_ordinal += 1;
+                } else if slot.is_regular() {
+                    *trie_col = Some(regular_ordinal);
+                    regular_ordinal += 1;
+                }
+            }
+        }
+
+        let mut static_cols = HashMap::new();
+        let mut regular_cols = HashMap::new();
+        for (slot, trie_col) in slots.iter().zip(&slot_trie_col) {
+            let Some(trie_col) = *trie_col else {
+                continue;
+            };
+            let cols = if slot.is_static() {
+                &mut static_cols
+            } else {
+                &mut regular_cols
+            };
+            cols.insert(trie_col, slot.cell_path_type.as_ref());
+        }
+        Ok(Self {
+            slot_trie_col,
+            static_cols,
+            regular_cols,
+        })
+    }
+}
+
 fn decode_single_segment(
     layout: &TrieLayoutDescriptor,
     seg_idx: u32,
@@ -372,8 +435,9 @@ fn decode_single_segment(
     row_count_out: &mut usize,
 ) -> Result<(), String> {
     let buf: &[u8] = &seg.live_trie_bytes;
-    let root_pos = seg.live_trie_root_pos;
+    let root_pos = buf.len();
     let is_reversed_single = seg.is_single_partition() && seg.is_reversed();
+    let columns = SegmentColumns::bind(layout, seg)?;
 
     let mut current_pk_refs: Vec<TrieCellRef> = Vec::new();
     let mut static_simple: HashMap<usize, TrieCellRef> = HashMap::new();
@@ -398,9 +462,8 @@ fn decode_single_segment(
                 let (p_start, p_len) = sc.payload_range().unwrap();
                 if p_len > 0 && buf[p_start] == TYPE_CELL {
                     record_cell(
-                        layout,
+                        &columns,
                         seg_idx,
-                        seg,
                         sc.path(),
                         0,
                         buf,
@@ -438,6 +501,7 @@ fn decode_single_segment(
             {
                 emit_row(
                     layout,
+                    &columns.slot_trie_col,
                     specs,
                     buf,
                     &current_pk_refs,
@@ -491,9 +555,8 @@ fn decode_single_segment(
                         part_had_static = true;
                         if !skip_static {
                             record_cell(
-                                layout,
+                                &columns,
                                 seg_idx,
-                                seg,
                                 cursor.path(),
                                 static_prefix_end,
                                 buf,
@@ -521,9 +584,8 @@ fn decode_single_segment(
                 let (cs, cl) = cursor.payload_range().unwrap();
                 if cl > 0 && buf[cs] == TYPE_CELL {
                     record_cell(
-                        layout,
+                        &columns,
                         seg_idx,
-                        seg,
                         cursor.path(),
                         row_prefix_end,
                         buf,
@@ -552,6 +614,7 @@ fn decode_single_segment(
                 .collect::<Result<Vec<_>, _>>()?;
             emit_row(
                 layout,
+                &columns.slot_trie_col,
                 specs,
                 buf,
                 &current_pk_refs,
@@ -576,6 +639,7 @@ fn decode_single_segment(
     if !current_pk_refs.is_empty() && part_had_static && !part_emitted_regular {
         emit_row(
             layout,
+            &columns.slot_trie_col,
             specs,
             buf,
             &current_pk_refs,
@@ -596,9 +660,8 @@ fn decode_single_segment(
 
 #[expect(clippy::too_many_arguments)]
 fn record_cell(
-    layout: &TrieLayoutDescriptor,
+    columns: &SegmentColumns<'_>,
     seg_idx: u32,
-    seg: &TrieSegment,
     path: &[u8],
     col_path_start: usize,
     buf: &[u8],
@@ -610,12 +673,12 @@ fn record_cell(
 ) -> Result<(), String> {
     let mut peek = Peekable::new(&path[col_path_start..]);
     let trie_col_id = decode_unsigned_varint(&mut peek)? as usize;
-    let layout_col_idx = if is_static {
-        seg.static_trie_to_layout.get(&trie_col_id).copied()
+    let mapped = if is_static {
+        &columns.static_cols
     } else {
-        seg.regular_trie_to_layout.get(&trie_col_id).copied()
+        &columns.regular_cols
     };
-    let Some(layout_col_idx) = layout_col_idx else {
+    let Some(&path_type) = mapped.get(&trie_col_id) else {
         return Ok(());
     };
 
@@ -643,7 +706,7 @@ fn record_cell(
         let len_u32 = u32::try_from(val_len)
             .map_err(|_| "TRIE_ROWS live trie cell length overflow".to_string())?;
         simple_map.insert(
-            layout_col_idx,
+            trie_col_id,
             TrieCellRef::LiveTrie {
                 seg_idx,
                 start: start_u32,
@@ -651,23 +714,13 @@ fn record_cell(
             },
         );
     } else {
-        let expected_kind = if is_static {
-            SOURCE_STATIC_COMPLEX
-        } else {
-            SOURCE_REGULAR_COMPLEX
-        };
-        let path_type = layout
-            .projection_slots
-            .iter()
-            .find(|s| s.source_kind == expected_kind && s.index == layout_col_idx)
-            .and_then(|s| s.cell_path_type.as_ref());
         let Some(pt) = path_type else {
             return Ok(());
         };
         let mut cell_path_bytes = Vec::new();
         decode_cell_path(pt, &mut peek, &mut cell_path_bytes)?;
         complex_map
-            .entry(layout_col_idx)
+            .entry(trie_col_id)
             .or_default()
             .push((cell_path_bytes, (val_start, val_len)));
     }
@@ -677,6 +730,7 @@ fn record_cell(
 #[expect(clippy::too_many_arguments)]
 fn emit_row(
     layout: &TrieLayoutDescriptor,
+    slot_trie_col: &[Option<usize>],
     specs: &[ColumnSpec<'_>],
     buf: &[u8],
     pk_refs: &[TrieCellRef],
@@ -691,56 +745,38 @@ fn emit_row(
     cells_out: &mut Vec<TrieCellRef>,
 ) -> Result<(), String> {
     for (slot_idx, slot) in layout.projection_slots.iter().enumerate() {
-        let cell_ref = match slot.source_kind {
-            SOURCE_PK_COMP => pk_refs
+        let trie_col = slot_trie_col[slot_idx];
+        let cell_ref = match (slot.source_kind, trie_col) {
+            (SOURCE_PK_COMP, _) => pk_refs
                 .get(slot.index)
                 .copied()
                 .unwrap_or(TrieCellRef::Null),
-            SOURCE_CK_COMP => {
-                if static_only {
-                    TrieCellRef::Null
-                } else {
-                    ck_refs
-                        .get(slot.index)
-                        .copied()
-                        .unwrap_or(TrieCellRef::Null)
-                }
-            }
-            SOURCE_STATIC_SIMPLE => static_simple
-                .get(&slot.index)
+            (SOURCE_CK_COMP, _) if !static_only => ck_refs
+                .get(slot.index)
                 .copied()
                 .unwrap_or(TrieCellRef::Null),
-            SOURCE_STATIC_COMPLEX => {
-                if let Some(&cached) = static_complex_cached.get(&slot.index) {
+            (SOURCE_STATIC_SIMPLE, Some(tc)) => {
+                static_simple.get(&tc).copied().unwrap_or(TrieCellRef::Null)
+            }
+            (SOURCE_STATIC_COMPLEX, Some(tc)) => {
+                if let Some(&cached) = static_complex_cached.get(&tc) {
                     cached
-                } else if let Some(c) = static_complex.get(&slot.index) {
+                } else if let Some(c) = static_complex.get(&tc) {
                     let assembled =
                         assemble_complex(slot.complex_kind, c, buf, specs.get(slot_idx), arena)?;
-                    static_complex_cached.insert(slot.index, assembled);
+                    static_complex_cached.insert(tc, assembled);
                     assembled
                 } else {
                     TrieCellRef::Null
                 }
             }
-            SOURCE_REGULAR_SIMPLE => {
-                if static_only {
-                    TrieCellRef::Null
-                } else {
-                    row_simple
-                        .get(&slot.index)
-                        .copied()
-                        .unwrap_or(TrieCellRef::Null)
-                }
+            (SOURCE_REGULAR_SIMPLE, Some(tc)) if !static_only => {
+                row_simple.get(&tc).copied().unwrap_or(TrieCellRef::Null)
             }
-            SOURCE_REGULAR_COMPLEX => {
-                if static_only {
-                    TrieCellRef::Null
-                } else if let Some(c) = row_complex.get(&slot.index) {
-                    assemble_complex(slot.complex_kind, c, buf, specs.get(slot_idx), arena)?
-                } else {
-                    TrieCellRef::Null
-                }
-            }
+            (SOURCE_REGULAR_COMPLEX, Some(tc)) if !static_only => match row_complex.get(&tc) {
+                Some(c) => assemble_complex(slot.complex_kind, c, buf, specs.get(slot_idx), arena)?,
+                None => TrieCellRef::Null,
+            },
             _ => TrieCellRef::Null,
         };
         cells_out.push(cell_ref);
@@ -845,789 +881,13 @@ fn assemble_complex(
     })
 }
 
-// ---- TrieWriteTemplate & TRIE_MUTATION Encoder ----
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TrieColumnBinding {
-    pub column_name: String,
-    pub is_static: bool,
-    pub trie_col_id: usize,
-    pub bind_index: i32,
-    pub complex_kind: u8,
-    pub cell_path_type: Option<ColumnType<'static>>,
-    pub value_type: ColumnType<'static>,
-    pub is_deletion: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TrieWriteTemplate {
-    pub template_version: u8,
-    pub table_id: Uuid,
-    pub template_schema_fingerprint: i64,
-    pub statement_kind: u8,
-    pub default_ttl: i32,
-    pub partitioner_id: u8,
-    pub timestamp_bind_index: i32,
-    pub ttl_bind_index: i32,
-    pub pk_types: Vec<ColumnType<'static>>,
-    pub pk_bind_indexes: Vec<i32>,
-    pub ck_components: Vec<ClusteringComponent>,
-    pub ck_bind_indexes: Vec<i32>,
-    pub column_bindings: Vec<TrieColumnBinding>,
-}
-
-impl TrieWriteTemplate {
-    pub fn is_partition_level_delete(&self) -> bool {
-        self.statement_kind == TEMPLATE_KIND_DELETE
-            && self.column_bindings.is_empty()
-            && self.ck_bind_indexes.is_empty()
-    }
-
-    pub fn is_point_row_delete(&self) -> bool {
-        self.statement_kind == TEMPLATE_KIND_DELETE
-            && self.column_bindings.is_empty()
-            && self.ck_bind_indexes.len() == self.ck_components.len()
-            && !self.ck_components.is_empty()
-    }
-}
-
-/// One bound parameter decoded from `SerializedValues` for `TRIE_MUTATION` encoding.
-#[derive(Debug, Clone, Copy)]
-pub enum BoundParam<'a> {
-    Value(&'a [u8]),
-    Null,
-    Unset,
-}
-
-/// Encodes a single prepared write's bound parameters into Cassandra's `TriePartitionUpdateSerializer`
-/// payload format (and returns `(raw_pk, payload, uses_client_ts, effective_ts)`).
-/// Returns `Ok(None)` if ineligible so caller can fall back to standard `EXECUTE`/`BATCH`.
-pub fn try_encode_partition_update(
-    tpl: &TrieWriteTemplate,
-    params: &[BoundParam<'_>],
-    default_ts: Option<i64>,
-    default_now_in_sec: Option<i64>,
-) -> Result<Option<EncodedPartitionUpdate>, String> {
-    let mut uses_client_ts = default_ts.is_some();
-    let approx_now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let mut ts = default_ts.unwrap_or_else(|| {
-        let now_us = i64::try_from(approx_now.as_micros()).unwrap_or(TIMESTAMP_EPOCH + 1);
-        now_us.max(TIMESTAMP_EPOCH + 1)
-    });
-    if tpl.timestamp_bind_index >= 0 {
-        match params.get(tpl.timestamp_bind_index as usize) {
-            Some(BoundParam::Value(b)) if b.len() == 8 => {
-                ts = i64::from_be_bytes((*b).try_into().unwrap());
-                uses_client_ts = true;
-            }
-            _ => return Ok(None),
-        }
-    }
-
-    let mut ttl = tpl.default_ttl;
-    if tpl.ttl_bind_index >= 0 {
-        match params.get(tpl.ttl_bind_index as usize) {
-            Some(BoundParam::Value(b)) if b.len() == 4 => {
-                ttl = i32::from_be_bytes((*b).try_into().unwrap());
-                if !(0..=20 * 365 * 24 * 60 * 60).contains(&ttl) {
-                    return Ok(None);
-                }
-            }
-            // Cassandra treats NULL or empty bytes bound to USING TTL ? as 0 (no expiry);
-            // only UNSET falls back to default_time_to_live.
-            Some(BoundParam::Null) | Some(BoundParam::Value([])) => ttl = 0,
-            Some(BoundParam::Unset) => {}
-            _ => return Ok(None),
-        }
-    }
-
-    let mut pk_comps: Vec<&[u8]> = Vec::with_capacity(tpl.pk_bind_indexes.len());
-    for &idx in &tpl.pk_bind_indexes {
-        if idx < 0 {
-            return Ok(None);
-        }
-        match params.get(idx as usize) {
-            Some(BoundParam::Value(b)) => pk_comps.push(b),
-            _ => return Ok(None),
-        }
-    }
-    let Ok(raw_pk) = pack_partition_key(&pk_comps) else {
-        return Ok(None);
-    };
-    if raw_pk.is_empty() {
-        return Ok(None);
-    }
-
-    let ck_oss50 = if !tpl.ck_bind_indexes.is_empty() {
-        if tpl.ck_bind_indexes.len() != tpl.ck_components.len() {
-            return Ok(None);
-        }
-        let mut ck_vals: Vec<Option<&[u8]>> = Vec::with_capacity(tpl.ck_bind_indexes.len());
-        for &idx in &tpl.ck_bind_indexes {
-            if idx < 0 {
-                return Ok(None);
-            }
-            match params.get(idx as usize) {
-                Some(BoundParam::Value(b)) => ck_vals.push(Some(b)),
-                _ => return Ok(None),
-            }
-        }
-        let encoded_ck = encode_clustering(&tpl.ck_components, &ck_vals)?;
-        if encoded_ck.len() > usize::from(u16::MAX) {
-            return Ok(None);
-        }
-        Some(encoded_ck)
-    } else if tpl.ck_components.is_empty() {
-        Some(encode_clustering(&tpl.ck_components, &[])?)
-    } else {
-        None
-    };
-
-    let mut has_complex_overwrite = false;
-    let mut any_deletion = tpl.is_partition_level_delete() || tpl.is_point_row_delete();
-    let mut any_expiring =
-        tpl.statement_kind == TEMPLATE_KIND_INSERT && ttl > 0 && ck_oss50.is_some();
-    let mut decoded_complex: Vec<Option<DecodedComplexElems<'_>>> =
-        vec![None; tpl.column_bindings.len()];
-
-    for (i, cb) in tpl.column_bindings.iter().enumerate() {
-        if cb.is_deletion {
-            any_deletion = true;
-            continue;
-        }
-        if cb.bind_index < 0 {
-            return Ok(None);
-        }
-        match params.get(cb.bind_index as usize) {
-            Some(BoundParam::Unset) | None => {}
-            Some(BoundParam::Null) => {
-                any_deletion = true;
-                if cb.complex_kind != COMPLEX_NONE {
-                    has_complex_overwrite = true;
-                }
-            }
-            Some(BoundParam::Value(raw_val)) => {
-                if cb.complex_kind != COMPLEX_NONE {
-                    has_complex_overwrite = true;
-                    any_deletion = true;
-                    let Some(elems) = decode_complex_elems(cb.complex_kind, raw_val) else {
-                        return Ok(None);
-                    };
-                    if !elems.is_empty() && ttl > 0 {
-                        any_expiring = true;
-                    }
-                    decoded_complex[i] = Some(elems);
-                } else if ttl > 0 {
-                    any_expiring = true;
-                }
-            }
-        }
-    }
-
-    if ts == i64::MIN {
-        return Ok(None);
-    }
-    let max_allowed_ldt = i64::from(i32::MAX) - 1;
-    let now_base = default_now_in_sec.unwrap_or_else(|| {
-        let max_placeholder_base = if any_expiring {
-            max_allowed_ldt - i64::from(ttl)
-        } else {
-            max_allowed_ldt
-        };
-        let now_s = i64::try_from(approx_now.as_secs()).unwrap_or(DELETION_TIME_EPOCH + 1);
-        now_s.min(max_placeholder_base).max(DELETION_TIME_EPOCH + 1)
-    });
-    let Some(min_ts) = (if has_complex_overwrite {
-        ts.checked_sub(1)
-    } else {
-        Some(ts)
-    }) else {
-        return Ok(None);
-    };
-    let max_exp_ldt = if any_expiring {
-        match now_base.checked_add(i64::from(ttl)) {
-            Some(v) => v,
-            None => return Ok(None),
-        }
-    } else {
-        DELETION_TIME_EPOCH
-    };
-    let min_ldt = if any_deletion {
-        now_base
-    } else if any_expiring {
-        max_exp_ldt
-    } else {
-        DELETION_TIME_EPOCH
-    };
-    let max_ldt = if any_expiring { max_exp_ldt } else { min_ldt };
-    if min_ts < TIMESTAMP_EPOCH
-        || (ts - min_ts) < 0
-        || min_ldt < DELETION_TIME_EPOCH
-        || min_ldt > max_allowed_ldt
-        || max_ldt > max_allowed_ldt
-        || (max_ldt - min_ldt) > i64::from(i32::MAX)
-    {
-        return Ok(None);
-    }
-    let min_ttl = if any_expiring { ttl } else { 0 };
-    let stats = EncodingStats {
-        min_timestamp: min_ts,
-        min_local_deletion_time: min_ldt,
-        min_ttl,
-    };
-
-    let mut live_entries = Vec::new();
-    let mut del_entries = Vec::new();
-    live_entries.push(TrieWriteEntry {
-        key: Vec::new(),
-        descent_payload: Some(vec![TYPE_PARTITION_MARKER]),
-        ascent_payload: None,
-    });
-
-    let mut used_statics: Vec<&TrieColumnBinding> = Vec::new();
-    let mut used_regulars: Vec<&TrieColumnBinding> = Vec::new();
-    let mut row_count = 0u32;
-    let mut tombstone_count = 0u32;
-    let mut data_size = 0u32;
-    let mut has_content = false;
-
-    if tpl.is_partition_level_delete() {
-        del_entries.push(TrieWriteEntry {
-            key: Vec::new(),
-            descent_payload: Some(encode_boundary(
-                stats,
-                None,
-                Some((ts, now_base, KIND_PARTITION)),
-                false,
-            )),
-            ascent_payload: Some(encode_boundary(
-                stats,
-                Some((ts, now_base, KIND_PARTITION)),
-                None,
-                false,
-            )),
-        });
-        tombstone_count += 1;
-        data_size = data_size.saturating_add(12);
-        has_content = true;
-    } else if tpl.is_point_row_delete() {
-        let Some(ck) = ck_oss50 else {
-            return Ok(None);
-        };
-        del_entries.push(TrieWriteEntry {
-            key: ck,
-            descent_payload: Some(encode_boundary(
-                stats,
-                None,
-                Some((ts, now_base, KIND_ROW)),
-                true,
-            )),
-            ascent_payload: Some(encode_boundary(
-                stats,
-                Some((ts, now_base, KIND_ROW)),
-                None,
-                true,
-            )),
-        });
-        tombstone_count += 1;
-        data_size = data_size.saturating_add(12);
-        has_content = true;
-    } else {
-        let mut wrote_static = false;
-        let mut wrote_regular = false;
-        let mut wrote_static_del_marker = false;
-        let mut wrote_regular_del_marker = false;
-        if tpl.statement_kind == TEMPLATE_KIND_INSERT
-            && let Some(ref ck) = ck_oss50
-        {
-            live_entries.push(TrieWriteEntry {
-                key: ck.clone(),
-                descent_payload: Some(encode_liveness(
-                    stats,
-                    ts,
-                    ttl,
-                    if ttl > 0 {
-                        now_base + i64::from(ttl)
-                    } else {
-                        0
-                    },
-                )),
-                ascent_payload: None,
-            });
-            wrote_regular = true;
-            has_content = true;
-            data_size = data_size.saturating_add(if ttl > 0 { 20 } else { 8 });
-        }
-
-        for (cb_idx, cb) in tpl.column_bindings.iter().enumerate() {
-            let row_prefix: &[u8] = if cb.is_static {
-                &[EXCLUDED]
-            } else if let Some(ref ck) = ck_oss50 {
-                ck.as_slice()
-            } else {
-                return Ok(None);
-            };
-            let mut col_path = row_prefix.to_vec();
-            encode_unsigned_varint(cb.trie_col_id as u64, &mut col_path);
-
-            if cb.is_deletion {
-                if cb.is_static {
-                    used_statics.push(cb);
-                } else {
-                    used_regulars.push(cb);
-                }
-                if cb.complex_kind != COMPLEX_NONE {
-                    ensure_row_del_marker(
-                        cb.is_static,
-                        row_prefix,
-                        stats,
-                        &mut wrote_static_del_marker,
-                        &mut wrote_regular_del_marker,
-                        &mut del_entries,
-                    );
-                    del_entries.push(TrieWriteEntry {
-                        key: col_path,
-                        descent_payload: Some(encode_boundary(
-                            stats,
-                            None,
-                            Some((ts, now_base, KIND_COLUMN)),
-                            false,
-                        )),
-                        ascent_payload: Some(encode_boundary(
-                            stats,
-                            Some((ts, now_base, KIND_COLUMN)),
-                            None,
-                            false,
-                        )),
-                    });
-                } else {
-                    ensure_empty_row(
-                        cb.is_static,
-                        row_prefix,
-                        &mut wrote_static,
-                        &mut wrote_regular,
-                        &mut live_entries,
-                    );
-                    live_entries.push(TrieWriteEntry {
-                        key: col_path,
-                        descent_payload: Some(encode_tombstone_cell(stats, ts, now_base)),
-                        ascent_payload: None,
-                    });
-                    tombstone_count += 1;
-                    data_size = data_size.saturating_add(20);
-                    has_content = true;
-                    continue;
-                }
-                tombstone_count += 1;
-                data_size = data_size.saturating_add(12);
-                has_content = true;
-                continue;
-            }
-
-            let param = match params.get(cb.bind_index as usize) {
-                Some(&p) => p,
-                None => return Ok(None),
-            };
-            if matches!(param, BoundParam::Unset) {
-                continue;
-            }
-            if cb.is_static {
-                used_statics.push(cb);
-            } else {
-                used_regulars.push(cb);
-            }
-
-            if cb.complex_kind != COMPLEX_NONE {
-                ensure_row_del_marker(
-                    cb.is_static,
-                    row_prefix,
-                    stats,
-                    &mut wrote_static_del_marker,
-                    &mut wrote_regular_del_marker,
-                    &mut del_entries,
-                );
-                let del_ts = ts - 1;
-                del_entries.push(TrieWriteEntry {
-                    key: col_path.clone(),
-                    descent_payload: Some(encode_boundary(
-                        stats,
-                        None,
-                        Some((del_ts, now_base, KIND_COLUMN)),
-                        false,
-                    )),
-                    ascent_payload: Some(encode_boundary(
-                        stats,
-                        Some((del_ts, now_base, KIND_COLUMN)),
-                        None,
-                        false,
-                    )),
-                });
-                data_size = data_size.saturating_add(12);
-                has_content = true;
-
-                if let Some(elems) = decoded_complex[cb_idx].take()
-                    && !elems.is_empty()
-                {
-                    ensure_empty_row(
-                        cb.is_static,
-                        row_prefix,
-                        &mut wrote_static,
-                        &mut wrote_regular,
-                        &mut live_entries,
-                    );
-                    live_entries.push(TrieWriteEntry {
-                        key: col_path.clone(),
-                        descent_payload: Some(vec![TYPE_COMPLEX_MARKER]),
-                        ascent_payload: None,
-                    });
-                    let pt = cb
-                        .cell_path_type
-                        .as_ref()
-                        .ok_or_else(|| "Missing cell_path_type".to_string())?;
-                    for (ek, ev) in elems {
-                        let mut full = col_path.clone();
-                        full.extend_from_slice(&encode_cell_path(pt, &ek)?);
-                        if full.len() > usize::from(u16::MAX) + 1024 {
-                            return Ok(None);
-                        }
-                        let payload = encode_live_cell(
-                            stats,
-                            ts,
-                            ttl,
-                            if ttl > 0 {
-                                now_base + i64::from(ttl)
-                            } else {
-                                0
-                            },
-                            ev,
-                        );
-                        data_size = data_size.saturating_add(20u32.saturating_add(ev.len() as u32));
-                        live_entries.push(TrieWriteEntry {
-                            key: full,
-                            descent_payload: Some(payload),
-                            ascent_payload: None,
-                        });
-                    }
-                }
-            } else {
-                ensure_empty_row(
-                    cb.is_static,
-                    row_prefix,
-                    &mut wrote_static,
-                    &mut wrote_regular,
-                    &mut live_entries,
-                );
-                match param {
-                    BoundParam::Null => {
-                        live_entries.push(TrieWriteEntry {
-                            key: col_path,
-                            descent_payload: Some(encode_tombstone_cell(stats, ts, now_base)),
-                            ascent_payload: None,
-                        });
-                        tombstone_count += 1;
-                        data_size = data_size.saturating_add(20);
-                    }
-                    BoundParam::Value(v) => {
-                        let payload = encode_live_cell(
-                            stats,
-                            ts,
-                            ttl,
-                            if ttl > 0 {
-                                now_base + i64::from(ttl)
-                            } else {
-                                0
-                            },
-                            v,
-                        );
-                        data_size = data_size.saturating_add(20u32.saturating_add(v.len() as u32));
-                        live_entries.push(TrieWriteEntry {
-                            key: col_path,
-                            descent_payload: Some(payload),
-                            ascent_payload: None,
-                        });
-                    }
-                    BoundParam::Unset => unreachable!(),
-                }
-                has_content = true;
-            }
-        }
-
-        if wrote_static {
-            row_count += 1;
-        }
-        if wrote_regular {
-            row_count += 1;
-        }
-    }
-
-    if !has_content {
-        return Ok(None);
-    }
-
-    used_statics.sort_by_key(|c| c.trie_col_id);
-    used_statics.dedup_by_key(|c| c.trie_col_id);
-    used_regulars.sort_by_key(|c| c.trie_col_id);
-    used_regulars.dedup_by_key(|c| c.trie_col_id);
-
-    let trie_bytes = write_deletion_aware_trie(&live_entries, &del_entries);
-
-    let mut out = Vec::with_capacity(64 + raw_pk.len() + trie_bytes.len());
-    write_unsigned_vint_u32(raw_pk.len() as u32, &mut out);
-    out.extend_from_slice(&raw_pk);
-    out.push(if has_content { 0 } else { IS_EMPTY_FLAG });
-    write_unsigned_vint_u32(row_count, &mut out);
-    write_unsigned_vint_u32(tombstone_count, &mut out);
-    write_unsigned_vint_u32(data_size, &mut out);
-
-    write_unsigned_vint((stats.min_timestamp - TIMESTAMP_EPOCH) as u64, &mut out);
-    write_unsigned_vint_u32(
-        (stats.min_local_deletion_time - DELETION_TIME_EPOCH) as u32,
-        &mut out,
-    );
-    write_unsigned_vint_u32((stats.min_ttl - TTL_EPOCH) as u32, &mut out);
-    write_columns(&used_statics, &mut out);
-    write_columns(&used_regulars, &mut out);
-    for c in &used_statics {
-        write_unsigned_vint_u32(c.trie_col_id as u32, &mut out);
-    }
-    for c in &used_regulars {
-        write_unsigned_vint_u32(c.trie_col_id as u32, &mut out);
-    }
-    write_unsigned_vint_u32(trie_bytes.len() as u32, &mut out);
-    out.extend_from_slice(&trie_bytes);
-
-    Ok(Some((
-        raw_pk,
-        out,
-        uses_client_ts,
-        if uses_client_ts { Some(ts) } else { None },
-    )))
-}
-
-fn ensure_row_del_marker(
-    is_static: bool,
-    row_prefix: &[u8],
-    stats: EncodingStats,
-    wrote_static: &mut bool,
-    wrote_regular: &mut bool,
-    del_entries: &mut Vec<TrieWriteEntry>,
-) {
-    let flag = if is_static {
-        wrote_static
-    } else {
-        wrote_regular
-    };
-    if !*flag {
-        let marker = encode_boundary(stats, None, None, true);
-        del_entries.push(TrieWriteEntry {
-            key: row_prefix.to_vec(),
-            descent_payload: Some(marker.clone()),
-            ascent_payload: Some(marker),
-        });
-        *flag = true;
-    }
-}
-
-fn ensure_empty_row(
-    is_static: bool,
-    row_prefix: &[u8],
-    wrote_static: &mut bool,
-    wrote_regular: &mut bool,
-    live_entries: &mut Vec<TrieWriteEntry>,
-) {
-    if is_static && !*wrote_static {
-        live_entries.push(TrieWriteEntry {
-            key: row_prefix.to_vec(),
-            descent_payload: Some(vec![TYPE_EMPTY_LIVENESS]),
-            ascent_payload: None,
-        });
-        *wrote_static = true;
-    } else if !is_static && !*wrote_regular {
-        live_entries.push(TrieWriteEntry {
-            key: row_prefix.to_vec(),
-            descent_payload: Some(vec![TYPE_EMPTY_LIVENESS]),
-            ascent_payload: None,
-        });
-        *wrote_regular = true;
-    }
-}
-
-fn write_columns(cols: &[&TrieColumnBinding], out: &mut Vec<u8>) {
-    write_unsigned_vint(cols.len() as u64, out);
-    for c in cols {
-        let nb = c.column_name.as_bytes();
-        write_unsigned_vint_u32(nb.len() as u32, out);
-        out.extend_from_slice(nb);
-    }
-}
-
-fn encode_liveness(stats: EncodingStats, ts: i64, ttl: i32, local_exp: i64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(16);
-    out.push(TYPE_LIVENESS);
-    let expiring = ttl > 0;
-    out.push(u8::from(expiring));
-    write_unsigned_vint((ts - stats.min_timestamp) as u64, &mut out);
-    if expiring {
-        write_unsigned_vint_u32((ttl - stats.min_ttl) as u32, &mut out);
-        write_unsigned_vint_u32((local_exp - stats.min_local_deletion_time) as u32, &mut out);
-    }
-    out
-}
-
-fn encode_live_cell(
-    stats: EncodingStats,
-    ts: i64,
-    ttl: i32,
-    local_exp: i64,
-    value: &[u8],
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(16 + value.len());
-    out.push(TYPE_CELL);
-    let expiring = ttl > 0;
-    out.push(if expiring { CELL_IS_EXPIRING } else { 0 });
-    write_unsigned_vint((ts - stats.min_timestamp) as u64, &mut out);
-    if expiring {
-        write_unsigned_vint_u32((local_exp - stats.min_local_deletion_time) as u32, &mut out);
-        write_unsigned_vint_u32((ttl - stats.min_ttl) as u32, &mut out);
-    }
-    out.extend_from_slice(value);
-    out
-}
-
-fn encode_tombstone_cell(stats: EncodingStats, ts: i64, local_del_time: i64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(16);
-    out.push(TYPE_CELL);
-    out.push(CELL_IS_DELETED);
-    write_unsigned_vint((ts - stats.min_timestamp) as u64, &mut out);
-    write_unsigned_vint_u32(
-        (local_del_time - stats.min_local_deletion_time) as u32,
-        &mut out,
-    );
-    out
-}
-
-fn encode_boundary(
-    stats: EncodingStats,
-    left: Option<(i64, i64, u8)>,
-    right: Option<(i64, i64, u8)>,
-    has_row_level_marker: bool,
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(24);
-    out.push(TYPE_TRIE_TOMBSTONE_MARKER);
-    write_covering(stats, left, &mut out);
-    write_covering(stats, right, &mut out);
-    out.push(0); // no point deletion
-    out.push(u8::from(has_row_level_marker));
-    out
-}
-
-fn write_covering(stats: EncodingStats, cov: Option<(i64, i64, u8)>, out: &mut Vec<u8>) {
-    match cov {
-        None => out.push(0),
-        Some((ts, ldt, kind)) => {
-            out.push(1);
-            write_unsigned_vint((ts - stats.min_timestamp) as u64, out);
-            write_unsigned_vint_u32((ldt - stats.min_local_deletion_time) as u32, out);
-            out.push(kind);
-        }
-    }
-}
-
-fn decode_complex_elems(complex_kind: u8, raw: &[u8]) -> Option<Vec<(Vec<u8>, &[u8])>> {
-    match complex_kind {
-        COMPLEX_MAP => {
-            if raw.len() < 4 {
-                return None;
-            }
-            let count_i32 = i32::from_be_bytes(raw[0..4].try_into().ok()?);
-            if count_i32 < 0 {
-                return None;
-            }
-            let count = count_i32 as usize;
-            let mut pos = 4;
-            let mut out = Vec::with_capacity(count.min((raw.len() - 4) / 8));
-            for _ in 0..count {
-                let klen = i32::from_be_bytes(raw.get(pos..pos + 4)?.try_into().ok()?);
-                if klen < 0 {
-                    return None;
-                }
-                pos += 4;
-                let klen_usize = klen as usize;
-                let k = raw.get(pos..pos.checked_add(klen_usize)?)?.to_vec();
-                pos += klen_usize;
-                let vlen = i32::from_be_bytes(raw.get(pos..pos + 4)?.try_into().ok()?);
-                if vlen < 0 {
-                    return None;
-                }
-                pos += 4;
-                let vlen_usize = vlen as usize;
-                let v = raw.get(pos..pos.checked_add(vlen_usize)?)?;
-                pos += vlen_usize;
-                out.push((k, v));
-            }
-            if pos != raw.len() {
-                return None;
-            }
-            Some(out)
-        }
-        COMPLEX_SET => {
-            if raw.len() < 4 {
-                return None;
-            }
-            let count_i32 = i32::from_be_bytes(raw[0..4].try_into().ok()?);
-            if count_i32 < 0 {
-                return None;
-            }
-            let count = count_i32 as usize;
-            let mut pos = 4;
-            let mut out = Vec::with_capacity(count.min((raw.len() - 4) / 4));
-            for _ in 0..count {
-                let elen = i32::from_be_bytes(raw.get(pos..pos + 4)?.try_into().ok()?);
-                if elen < 0 {
-                    return None;
-                }
-                pos += 4;
-                let elen_usize = elen as usize;
-                let e = raw.get(pos..pos.checked_add(elen_usize)?)?.to_vec();
-                pos += elen_usize;
-                out.push((e, &[] as &[u8]));
-            }
-            if pos != raw.len() {
-                return None;
-            }
-            Some(out)
-        }
-        COMPLEX_UDT => {
-            let mut pos = 0;
-            let mut idx: i16 = 0;
-            let mut out = Vec::new();
-            while pos < raw.len() {
-                let flen = i32::from_be_bytes(raw.get(pos..pos + 4)?.try_into().ok()?);
-                pos += 4;
-                if flen >= 0 {
-                    let flen_usize = flen as usize;
-                    let fv = raw.get(pos..pos.checked_add(flen_usize)?)?;
-                    pos += flen_usize;
-                    out.push((idx.to_be_bytes().to_vec(), fv));
-                } else if flen != -1 {
-                    return None;
-                }
-                idx = idx.checked_add(1)?;
-            }
-            Some(out)
-        }
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::byte_comparable::{encode_cell_path, encode_clustering, encode_unsigned_varint};
+    use super::on_disk_trie::{TrieWriteEntry, write_deletion_aware_trie};
     use super::*;
     use crate::frame::response::result::{CollectionType, NativeType, TableSpec, UserDefinedType};
     use std::borrow::Cow;
-    use std::sync::Arc;
 
     fn hex_to_bytes(hex: &str) -> Vec<u8> {
         (0..hex.len())
@@ -1791,109 +1051,242 @@ mod tests {
         );
     }
 
-    #[test]
-    fn round_trips_reversed_trie_rows_with_static_and_zero_copy_slices() {
-        let layout = TrieLayoutDescriptor {
-            layout_version: LAYOUT_VERSION_1,
+    fn live_cell(value: &[u8]) -> Vec<u8> {
+        // Flags 0 and a zero timestamp delta.
+        let mut cell = vec![TYPE_CELL, 0, 0];
+        cell.extend_from_slice(value);
+        cell
+    }
+
+    fn entry(key: Vec<u8>, payload: Vec<u8>) -> TrieWriteEntry {
+        TrieWriteEntry {
+            key,
+            descent_payload: Some(payload),
+            ascent_payload: None,
+        }
+    }
+
+    fn slot(source_kind: u8, index: usize) -> ProjectionSlot {
+        ProjectionSlot {
+            source_kind,
+            index,
+            complex_kind: COMPLEX_NONE,
+            cell_path_type: None,
+        }
+    }
+
+    fn int_ck_layout(projection_slots: Vec<ProjectionSlot>) -> TrieLayoutDescriptor {
+        TrieLayoutDescriptor {
             partitioner_id: byte_comparable::PARTITIONER_MURMUR3,
             partition_key_types: vec![ColumnType::Native(NativeType::Int)],
             clustering_components: vec![ClusteringComponent {
                 base_type: ColumnType::Native(NativeType::Int),
                 reversed: false,
             }],
-            projection_slots: vec![
-                ProjectionSlot {
-                    source_kind: SOURCE_PK_COMP,
-                    index: 0,
-                    complex_kind: COMPLEX_NONE,
-                    cell_path_type: None,
-                },
-                ProjectionSlot {
-                    source_kind: SOURCE_CK_COMP,
-                    index: 0,
-                    complex_kind: COMPLEX_NONE,
-                    cell_path_type: None,
-                },
-                ProjectionSlot {
-                    source_kind: SOURCE_STATIC_SIMPLE,
-                    index: 0,
-                    complex_kind: COMPLEX_NONE,
-                    cell_path_type: None,
-                },
-                ProjectionSlot {
-                    source_kind: SOURCE_REGULAR_SIMPLE,
-                    index: 0,
-                    complex_kind: COMPLEX_NONE,
-                    cell_path_type: None,
-                },
-            ],
-        };
+            projection_slots,
+        }
+    }
 
-        let mut live = vec![TrieWriteEntry {
-            key: Vec::new(),
-            descent_payload: Some(vec![TYPE_PARTITION_MARKER]),
-            ascent_payload: None,
-        }];
-        live.push(TrieWriteEntry {
-            key: vec![EXCLUDED],
-            descent_payload: Some(vec![TYPE_EMPTY_LIVENESS]),
-            ascent_payload: None,
-        });
+    fn int_specs(count: usize) -> Vec<ColumnSpec<'static>> {
+        (0..count)
+            .map(|i| {
+                ColumnSpec::owned(
+                    format!("c{i}"),
+                    ColumnType::Native(NativeType::Int),
+                    TableSpec::borrowed("ks", "t"),
+                )
+            })
+            .collect()
+    }
+
+    /// Single-partition live trie of `(pk int, ck int, s0 int static, s1 int static, v0 int,
+    /// v1 int, PRIMARY KEY (pk, ck))`: static trie column `j` holds `100 + j`, and regular trie
+    /// column `j` of row `ck` holds `ck * 10 + j`.
+    fn static_and_regular_trie(cks: &[i32]) -> Bytes {
+        let mut live = vec![
+            entry(Vec::new(), vec![TYPE_PARTITION_MARKER]),
+            entry(vec![EXCLUDED], vec![TYPE_EMPTY_LIVENESS]),
+        ];
+        for j in 0..2 {
+            let mut key = vec![EXCLUDED];
+            encode_unsigned_varint(j, &mut key);
+            live.push(entry(key, live_cell(&(100 + j as i32).to_be_bytes())));
+        }
+        let cks_layout = int_ck_layout(Vec::new()).clustering_components;
+        for &ck in cks {
+            let row_key = encode_clustering(&cks_layout, &[Some(&ck.to_be_bytes())]).unwrap();
+            live.push(entry(row_key.clone(), vec![TYPE_EMPTY_LIVENESS]));
+            for j in 0..2 {
+                let mut key = row_key.clone();
+                encode_unsigned_varint(j, &mut key);
+                live.push(entry(key, live_cell(&(ck * 10 + j as i32).to_be_bytes())));
+            }
+        }
+        Bytes::from(write_deletion_aware_trie(&live, &[]))
+    }
+
+    /// Static and regular `(trieColId, resultSlot)` pairs.
+    type ColumnRemap = (Vec<(usize, usize)>, Vec<(usize, usize)>);
+
+    /// Decodes a single-partition segment of `static_and_regular_trie(cks)` for `pk = 7` into
+    /// rows of `i32` cells.
+    fn decode_int_rows(
+        layout: TrieLayoutDescriptor,
+        cks: &[i32],
+        column_remap: Option<ColumnRemap>,
+    ) -> Result<Vec<Vec<Option<i32>>>, String> {
+        let slot_count = layout.projection_slots.len();
+        let mut flags = SEGMENT_FLAG_SINGLE_PARTITION | SEGMENT_FLAG_HAS_STATIC_ROW;
+        let (static_column_map, regular_column_map) = match column_remap {
+            Some(maps) => {
+                flags |= SEGMENT_FLAG_HAS_COLUMN_REMAP;
+                maps
+            }
+            None => (Vec::new(), Vec::new()),
+        };
+        let seg = TrieSegment {
+            segment_flags: flags,
+            segment_row_count: cks.len(),
+            single_partition_key: Some(Bytes::copy_from_slice(&7i32.to_be_bytes())),
+            static_column_map,
+            regular_column_map,
+            live_trie_bytes: static_and_regular_trie(cks),
+            row_order: None,
+        };
+        let storage = TrieRowsStorage::new(Arc::new(layout), vec![seg]);
+        let decoded = storage.ensure_decoded(&int_specs(slot_count))?;
+        Ok(decoded
+            .cells
+            .chunks(slot_count)
+            .map(|row| {
+                row.iter()
+                    .map(|&c| {
+                        storage
+                            .resolve_cell(decoded, c)
+                            .map(|b| i32::from_be_bytes(b.try_into().unwrap()))
+                    })
+                    .collect()
+            })
+            .collect())
+    }
+
+    #[test]
+    fn identity_column_mapping_reads_jth_static_and_regular_slots() {
+        let layout = int_ck_layout(vec![
+            slot(SOURCE_PK_COMP, 0),
+            slot(SOURCE_CK_COMP, 0),
+            slot(SOURCE_REGULAR_SIMPLE, 0),
+            slot(SOURCE_STATIC_SIMPLE, 0),
+            slot(SOURCE_REGULAR_SIMPLE, 0),
+            slot(SOURCE_STATIC_SIMPLE, 0),
+        ]);
+        assert_eq!(
+            decode_int_rows(layout, &[1, 2], None).unwrap(),
+            vec![
+                vec![Some(7), Some(1), Some(10), Some(100), Some(11), Some(101)],
+                vec![Some(7), Some(2), Some(20), Some(100), Some(21), Some(101)],
+            ]
+        );
+    }
+
+    #[test]
+    fn identity_column_mapping_ignores_trie_columns_without_slot() {
+        let layout = int_ck_layout(vec![
+            slot(SOURCE_CK_COMP, 0),
+            slot(SOURCE_REGULAR_SIMPLE, 0),
+        ]);
+        assert_eq!(
+            decode_int_rows(layout, &[3], None).unwrap(),
+            vec![vec![Some(3), Some(30)]]
+        );
+    }
+
+    #[test]
+    fn column_remap_maps_duplicate_and_subset_projections() {
+        // SELECT v1, pk, v1, s1, v0 where the trie holds v0 and v1, s0 and s1.
+        let layout = int_ck_layout(vec![
+            slot(SOURCE_REGULAR_SIMPLE, 0),
+            slot(SOURCE_PK_COMP, 0),
+            slot(SOURCE_REGULAR_SIMPLE, 0),
+            slot(SOURCE_STATIC_SIMPLE, 0),
+            slot(SOURCE_REGULAR_SIMPLE, 0),
+        ]);
+        let static_map = vec![(1, 3)];
+        let regular_map = vec![(1, 0), (1, 2), (0, 4)];
+        assert_eq!(
+            decode_int_rows(layout, &[1, 2], Some((static_map, regular_map))).unwrap(),
+            vec![
+                vec![Some(11), Some(7), Some(11), Some(101), Some(10)],
+                vec![Some(21), Some(7), Some(21), Some(101), Some(20)],
+            ]
+        );
+    }
+
+    #[test]
+    fn column_remap_leaves_unmapped_slots_null() {
+        let layout = int_ck_layout(vec![
+            slot(SOURCE_STATIC_SIMPLE, 0),
+            slot(SOURCE_REGULAR_SIMPLE, 0),
+            slot(SOURCE_REGULAR_SIMPLE, 0),
+        ]);
+        assert_eq!(
+            decode_int_rows(layout, &[4], Some((Vec::new(), vec![(0, 2)]))).unwrap(),
+            vec![vec![None, None, Some(40)]]
+        );
+    }
+
+    #[test]
+    fn column_remap_rejects_slot_of_other_column_kind() {
+        let layout = int_ck_layout(vec![
+            slot(SOURCE_STATIC_SIMPLE, 0),
+            slot(SOURCE_REGULAR_SIMPLE, 0),
+        ]);
+        let err =
+            decode_int_rows(layout.clone(), &[1], Some((vec![(0, 1)], Vec::new()))).unwrap_err();
+        assert!(err.contains("static column remap targets slot 1"), "{err}");
+        let err = decode_int_rows(layout, &[1], Some((Vec::new(), vec![(0, 0)]))).unwrap_err();
+        assert!(err.contains("regular column remap targets slot 0"), "{err}");
+    }
+
+    #[test]
+    fn round_trips_reversed_trie_rows_with_static_and_zero_copy_slices() {
+        let layout = int_ck_layout(vec![
+            slot(SOURCE_PK_COMP, 0),
+            slot(SOURCE_CK_COMP, 0),
+            slot(SOURCE_STATIC_SIMPLE, 0),
+            slot(SOURCE_REGULAR_SIMPLE, 0),
+        ]);
+
+        let mut live = vec![
+            entry(Vec::new(), vec![TYPE_PARTITION_MARKER]),
+            entry(vec![EXCLUDED], vec![TYPE_EMPTY_LIVENESS]),
+        ];
         let mut st_col_key = vec![EXCLUDED];
         encode_unsigned_varint(0, &mut st_col_key);
-        live.push(TrieWriteEntry {
-            key: st_col_key,
-            descent_payload: Some(encode_live_cell(
-                EncodingStats::NO_STATS,
-                TIMESTAMP_EPOCH,
-                0,
-                0,
-                b"st",
-            )),
-            ascent_payload: None,
-        });
+        live.push(entry(st_col_key, live_cell(b"st")));
 
         for ck in [1i32, 2i32] {
             let ck_bytes = ck.to_be_bytes();
             let ck_key =
                 encode_clustering(&layout.clustering_components, &[Some(&ck_bytes)]).unwrap();
-            live.push(TrieWriteEntry {
-                key: ck_key.clone(),
-                descent_payload: Some(vec![TYPE_EMPTY_LIVENESS]),
-                ascent_payload: None,
-            });
+            live.push(entry(ck_key.clone(), vec![TYPE_EMPTY_LIVENESS]));
             let mut c_key = ck_key;
             encode_unsigned_varint(0, &mut c_key);
-            let val = (ck * 100).to_be_bytes();
-            live.push(TrieWriteEntry {
-                key: c_key,
-                descent_payload: Some(encode_live_cell(
-                    EncodingStats::NO_STATS,
-                    TIMESTAMP_EPOCH,
-                    0,
-                    0,
-                    &val,
-                )),
-                ascent_payload: None,
-            });
+            live.push(entry(c_key, live_cell(&(ck * 100).to_be_bytes())));
         }
 
-        let trie_bytes = Bytes::from(write_deletion_aware_trie(&live, &[]));
-        let root_pos = trie_bytes.len();
         let seg = TrieSegment {
             segment_flags: SEGMENT_FLAG_SINGLE_PARTITION
                 | SEGMENT_FLAG_REVERSED
                 | SEGMENT_FLAG_HAS_STATIC_ROW,
             segment_row_count: 2,
             single_partition_key: Some(Bytes::copy_from_slice(&7i32.to_be_bytes())),
-            encoding_stats: EncodingStats::NO_STATS,
-            static_trie_to_layout: [(0, 0)].into_iter().collect(),
-            regular_trie_to_layout: [(0, 0)].into_iter().collect(),
-            live_trie_root_pos: root_pos,
-            live_trie_bytes: trie_bytes,
+            static_column_map: Vec::new(),
+            regular_column_map: Vec::new(),
+            live_trie_bytes: Bytes::from(write_deletion_aware_trie(&live, &[])),
             row_order: None,
         };
-        let storage = TrieRowsStorage::new(layout, vec![seg]);
+        let storage = TrieRowsStorage::new(Arc::new(layout), vec![seg]);
         let ts = TableSpec::borrowed("ks", "t");
         let specs = vec![
             ColumnSpec::borrowed("pk", ColumnType::Native(NativeType::Int), ts.clone()),
@@ -1927,87 +1320,47 @@ mod tests {
             storage.resolve_cell(decoded, decoded.cells[7]),
             Some(&100i32.to_be_bytes()[..])
         );
-        // Verify scalar cell is borrowed directly from live_trie_bytes (zero copy)!
+        // Scalar cells borrow from live_trie_bytes.
         assert!(matches!(decoded.cells[3], TrieCellRef::LiveTrie { .. }));
     }
 
     #[test]
     fn preserves_ascending_complex_order_on_reversed_trie_rows() {
-        let layout = TrieLayoutDescriptor {
-            layout_version: LAYOUT_VERSION_1,
-            partitioner_id: byte_comparable::PARTITIONER_MURMUR3,
-            partition_key_types: vec![ColumnType::Native(NativeType::Int)],
-            clustering_components: vec![ClusteringComponent {
-                base_type: ColumnType::Native(NativeType::Int),
-                reversed: false,
-            }],
-            projection_slots: vec![
-                ProjectionSlot {
-                    source_kind: SOURCE_PK_COMP,
-                    index: 0,
-                    complex_kind: COMPLEX_NONE,
-                    cell_path_type: None,
-                },
-                ProjectionSlot {
-                    source_kind: SOURCE_REGULAR_COMPLEX,
-                    index: 0,
-                    complex_kind: COMPLEX_LIST,
-                    cell_path_type: Some(ColumnType::Native(NativeType::Int)),
-                },
-            ],
-        };
+        let layout = int_ck_layout(vec![
+            slot(SOURCE_PK_COMP, 0),
+            ProjectionSlot {
+                source_kind: SOURCE_REGULAR_COMPLEX,
+                index: 0,
+                complex_kind: COMPLEX_LIST,
+                cell_path_type: Some(ColumnType::Native(NativeType::Int)),
+            },
+        ]);
         let ck_key =
             encode_clustering(&layout.clustering_components, &[Some(&1i32.to_be_bytes())]).unwrap();
         let mut col_key = ck_key.clone();
         encode_unsigned_varint(0, &mut col_key);
         let mut live = vec![
-            TrieWriteEntry {
-                key: Vec::new(),
-                descent_payload: Some(vec![TYPE_PARTITION_MARKER]),
-                ascent_payload: None,
-            },
-            TrieWriteEntry {
-                key: ck_key,
-                descent_payload: Some(vec![TYPE_EMPTY_LIVENESS]),
-                ascent_payload: None,
-            },
-            TrieWriteEntry {
-                key: col_key.clone(),
-                descent_payload: Some(vec![TYPE_COMPLEX_MARKER]),
-                ascent_payload: None,
-            },
+            entry(Vec::new(), vec![TYPE_PARTITION_MARKER]),
+            entry(ck_key, vec![TYPE_EMPTY_LIVENESS]),
+            entry(col_key.clone(), vec![TYPE_COMPLEX_MARKER]),
         ];
         for (i, label) in [(1i32, b"a"), (2i32, b"b"), (3i32, b"c")] {
             let mut k = col_key.clone();
             k.extend_from_slice(
                 &encode_cell_path(&ColumnType::Native(NativeType::Int), &i.to_be_bytes()).unwrap(),
             );
-            live.push(TrieWriteEntry {
-                key: k,
-                descent_payload: Some(encode_live_cell(
-                    EncodingStats::NO_STATS,
-                    TIMESTAMP_EPOCH,
-                    0,
-                    0,
-                    label,
-                )),
-                ascent_payload: None,
-            });
+            live.push(entry(k, live_cell(label)));
         }
-        let trie_bytes = Bytes::from(write_deletion_aware_trie(&live, &[]));
-        let root_pos = trie_bytes.len();
         let seg = TrieSegment {
             segment_flags: SEGMENT_FLAG_SINGLE_PARTITION | SEGMENT_FLAG_REVERSED,
             segment_row_count: 1,
             single_partition_key: Some(Bytes::copy_from_slice(&7i32.to_be_bytes())),
-            encoding_stats: EncodingStats::NO_STATS,
-            static_trie_to_layout: HashMap::new(),
-            regular_trie_to_layout: [(0, 0)].into_iter().collect(),
-            live_trie_root_pos: root_pos,
-            live_trie_bytes: trie_bytes,
+            static_column_map: Vec::new(),
+            regular_column_map: Vec::new(),
+            live_trie_bytes: Bytes::from(write_deletion_aware_trie(&live, &[])),
             row_order: None,
         };
-        let storage = TrieRowsStorage::new(layout, vec![seg]);
+        let storage = TrieRowsStorage::new(Arc::new(layout), vec![seg]);
         let ts = TableSpec::borrowed("ks", "t");
         let specs = vec![
             ColumnSpec::borrowed("pk", ColumnType::Native(NativeType::Int), ts.clone()),
@@ -2022,7 +1375,6 @@ mod tests {
         ];
         let decoded = storage.ensure_decoded(&specs).unwrap();
         let list_bytes = storage.resolve_cell(decoded, decoded.cells[1]).unwrap();
-        // Expect 3 elements in ascending order: "a", "b", "c"
         let mut expected = Vec::new();
         expected.extend_from_slice(&3i32.to_be_bytes());
         for s in [b"a", b"b", b"c"] {
@@ -2030,125 +1382,6 @@ mod tests {
             expected.extend_from_slice(s);
         }
         assert_eq!(list_bytes, expected.as_slice());
-    }
-
-    #[test]
-    fn encode_partition_update_null_ttl_null_complex_empty_map_and_all_unset() {
-        let tpl = TrieWriteTemplate {
-            template_version: TEMPLATE_VERSION_1,
-            table_id: Uuid::from_u128(1),
-            template_schema_fingerprint: 0x1234,
-            statement_kind: TEMPLATE_KIND_UPDATE,
-            default_ttl: 600,
-            partitioner_id: byte_comparable::PARTITIONER_MURMUR3,
-            timestamp_bind_index: -1,
-            ttl_bind_index: 2,
-            pk_types: vec![ColumnType::Native(NativeType::Int)],
-            pk_bind_indexes: vec![0],
-            ck_components: vec![],
-            ck_bind_indexes: vec![],
-            column_bindings: vec![TrieColumnBinding {
-                column_name: "m".to_string(),
-                is_static: false,
-                trie_col_id: 0,
-                bind_index: 1,
-                complex_kind: COMPLEX_MAP,
-                cell_path_type: Some(ColumnType::Native(NativeType::Text)),
-                value_type: ColumnType::Collection {
-                    frozen: false,
-                    typ: CollectionType::Map(
-                        Box::new(ColumnType::Native(NativeType::Text)),
-                        Box::new(ColumnType::Native(NativeType::Int)),
-                    ),
-                },
-                is_deletion: false,
-            }],
-        };
-        let pk_bytes = 1i32.to_be_bytes();
-        let ts = 1_700_000_000_000_000i64;
-        let now = 1_700_000_000i64;
-
-        // 1. Null map + null TTL -> TTL=0, min_timestamp = ts - 1
-        let (_, payload, _, _) = try_encode_partition_update(
-            &tpl,
-            &[
-                BoundParam::Value(&pk_bytes),
-                BoundParam::Null,
-                BoundParam::Null,
-            ],
-            Some(ts),
-            Some(now),
-        )
-        .unwrap()
-        .expect("should encode null map");
-        let mut s = payload.as_slice();
-        let pk_len = read_unsigned_vint(&mut s).unwrap() as usize;
-        s = &s[pk_len + 1..]; // skip pk + flags
-        let _ = read_unsigned_vint(&mut s).unwrap(); // rows
-        let _ = read_unsigned_vint(&mut s).unwrap(); // tombstones
-        let _ = read_unsigned_vint(&mut s).unwrap(); // data_size
-        let min_ts = TIMESTAMP_EPOCH + read_unsigned_vint(&mut s).unwrap() as i64;
-        let _min_ldt = read_unsigned_vint(&mut s).unwrap();
-        let min_ttl = read_unsigned_vint(&mut s).unwrap();
-        assert_eq!(min_ts, ts - 1);
-        assert_eq!(min_ttl, 0);
-
-        // 2. Empty map (4-byte 0 count) + positive TTL 60 -> no live cells -> min_ttl = 0
-        let empty_map = 0i32.to_be_bytes();
-        let ttl60 = 60i32.to_be_bytes();
-        let (_, payload2, _, _) = try_encode_partition_update(
-            &tpl,
-            &[
-                BoundParam::Value(&pk_bytes),
-                BoundParam::Value(&empty_map),
-                BoundParam::Value(&ttl60),
-            ],
-            Some(ts),
-            Some(now),
-        )
-        .unwrap()
-        .expect("should encode empty map");
-        let mut s2 = payload2.as_slice();
-        let pk_len2 = read_unsigned_vint(&mut s2).unwrap() as usize;
-        s2 = &s2[pk_len2 + 1..];
-        let _ = read_unsigned_vint(&mut s2).unwrap();
-        let _ = read_unsigned_vint(&mut s2).unwrap();
-        let _ = read_unsigned_vint(&mut s2).unwrap();
-        let _ = read_unsigned_vint(&mut s2).unwrap();
-        let _ = read_unsigned_vint(&mut s2).unwrap();
-        assert_eq!(read_unsigned_vint(&mut s2).unwrap(), 0);
-
-        // 3. All-UNSET UPDATE -> returns Ok(None) (fallback)
-        assert!(
-            try_encode_partition_update(
-                &tpl,
-                &[
-                    BoundParam::Value(&pk_bytes),
-                    BoundParam::Unset,
-                    BoundParam::Unset,
-                ],
-                Some(ts),
-                Some(now),
-            )
-            .unwrap()
-            .is_none()
-        );
-
-        // 4. Malformed 0-byte map -> returns Ok(None) (fallback, not destructive delete)
-        assert!(
-            try_encode_partition_update(
-                &tpl,
-                &[
-                    BoundParam::Value(&pk_bytes),
-                    BoundParam::Value(&[]),
-                    BoundParam::Unset,
-                ],
-                Some(ts),
-                Some(now),
-            )
-            .unwrap()
-            .is_none()
-        );
     }
 
     #[test]
@@ -2220,178 +1453,5 @@ mod tests {
         let mut dec = Vec::new();
         decode_cell_path(&int_ty, &mut p, &mut dec).unwrap();
         assert!(dec.is_empty());
-    }
-
-    #[test]
-    fn live_scalar_using_ttl_null_disables_default_ttl_expiration() {
-        let tpl = TrieWriteTemplate {
-            template_version: TEMPLATE_VERSION_1,
-            table_id: uuid::Uuid::nil(),
-            template_schema_fingerprint: 77,
-            statement_kind: TEMPLATE_KIND_INSERT,
-            default_ttl: 3600,
-            partitioner_id: byte_comparable::PARTITIONER_MURMUR3,
-            timestamp_bind_index: -1,
-            ttl_bind_index: 2,
-            pk_types: vec![ColumnType::Native(NativeType::Int)],
-            pk_bind_indexes: vec![0],
-            ck_components: vec![],
-            ck_bind_indexes: vec![],
-            column_bindings: vec![TrieColumnBinding {
-                column_name: "v".to_string(),
-                is_static: false,
-                trie_col_id: 0,
-                bind_index: 1,
-                complex_kind: COMPLEX_NONE,
-                cell_path_type: None,
-                value_type: ColumnType::Native(NativeType::Text),
-                is_deletion: false,
-            }],
-        };
-        let pk_bytes = 5i32.to_be_bytes();
-        let (_, payload, _, _) = try_encode_partition_update(
-            &tpl,
-            &[
-                BoundParam::Value(&pk_bytes),
-                BoundParam::Value(b"hello"),
-                BoundParam::Null,
-            ],
-            Some(TIMESTAMP_EPOCH + 1000),
-            Some(1_700_000_000),
-        )
-        .unwrap()
-        .expect("should encode live scalar with USING TTL NULL");
-        // Parse header EncodingStats: pkLen, pk, flags, staticCount, regularCount, minTs, minLdt, minTtl
-        let mut s = payload.as_slice();
-        let pk_len = read_unsigned_vint(&mut s).unwrap() as usize;
-        s = &s[pk_len + 1..];
-        let _ = read_unsigned_vint(&mut s).unwrap();
-        let _ = read_unsigned_vint(&mut s).unwrap();
-        let _ = read_unsigned_vint(&mut s).unwrap();
-        let _ = read_unsigned_vint(&mut s).unwrap();
-        let _ = read_unsigned_vint(&mut s).unwrap();
-        assert_eq!(
-            read_unsigned_vint(&mut s).unwrap(),
-            0,
-            "USING TTL NULL must disable expiration (min_ttl = 0) on live cell"
-        );
-    }
-
-    #[test]
-    fn placeholder_stats_widths_long_ttl_clamp_and_exact_data_size() {
-        fn parse_header_stats(payload: &[u8]) -> (u64, i64, i64, u64) {
-            let mut s = payload;
-            let pk_len = read_unsigned_vint(&mut s).unwrap() as usize;
-            s = &s[pk_len + 1..];
-            let _rows = read_unsigned_vint(&mut s).unwrap();
-            let _tombstones = read_unsigned_vint(&mut s).unwrap();
-            let data_size = read_unsigned_vint(&mut s).unwrap();
-            let min_ts = TIMESTAMP_EPOCH + read_unsigned_vint(&mut s).unwrap() as i64;
-            let min_ldt = DELETION_TIME_EPOCH + read_unsigned_vint(&mut s).unwrap() as i64;
-            let min_ttl = read_unsigned_vint(&mut s).unwrap();
-            (data_size, min_ts, min_ldt, min_ttl)
-        }
-
-        let tpl = TrieWriteTemplate {
-            template_version: TEMPLATE_VERSION_1,
-            table_id: uuid::Uuid::nil(),
-            template_schema_fingerprint: 88,
-            statement_kind: TEMPLATE_KIND_INSERT,
-            default_ttl: 0,
-            partitioner_id: byte_comparable::PARTITIONER_MURMUR3,
-            timestamp_bind_index: -1,
-            ttl_bind_index: 2,
-            pk_types: vec![ColumnType::Native(NativeType::Int)],
-            pk_bind_indexes: vec![0],
-            ck_components: vec![],
-            ck_bind_indexes: vec![],
-            column_bindings: vec![TrieColumnBinding {
-                column_name: "v".to_string(),
-                is_static: false,
-                trie_col_id: 0,
-                bind_index: 1,
-                complex_kind: COMPLEX_NONE,
-                cell_path_type: None,
-                value_type: ColumnType::Native(NativeType::Text),
-                is_deletion: false,
-            }],
-        };
-        let pk_bytes = 1i32.to_be_bytes();
-
-        // No client timestamp or now_in_sec: non-expiring INSERT -> liveness(8) + cell(20 + 5) = 33.
-        let (_, payload, uses_client_ts, _) = try_encode_partition_update(
-            &tpl,
-            &[
-                BoundParam::Value(&pk_bytes),
-                BoundParam::Value(b"hello"),
-                BoundParam::Unset,
-            ],
-            None,
-            None,
-        )
-        .unwrap()
-        .expect("should encode with placeholder timestamp");
-        assert!(!uses_client_ts);
-        let (data_size, min_ts, min_ldt, min_ttl) = parse_header_stats(&payload);
-        assert_eq!(data_size, 33);
-        assert!(min_ts > TIMESTAMP_EPOCH + 1_000_000_000);
-        assert_eq!(min_ldt, DELETION_TIME_EPOCH);
-        assert_eq!(min_ttl, 0);
-
-        // Expiring INSERT with 15-year TTL and no client now_in_sec clamps placeholder now_base
-        // instead of falling back, with data_size = liveness(20) + cell(20 + 5) = 45.
-        let long_ttl = 15 * 365 * 24 * 60 * 60i32;
-        let long_ttl_bytes = long_ttl.to_be_bytes();
-        let (_, ttl_payload, _, _) = try_encode_partition_update(
-            &tpl,
-            &[
-                BoundParam::Value(&pk_bytes),
-                BoundParam::Value(b"hello"),
-                BoundParam::Value(&long_ttl_bytes),
-            ],
-            None,
-            None,
-        )
-        .unwrap()
-        .expect("15-year TTL without client now_in_sec must clamp instead of falling back");
-        let (ttl_data_size, _, ttl_min_ldt, ttl_min_ttl) = parse_header_stats(&ttl_payload);
-        assert_eq!(ttl_data_size, 45);
-        assert!(ttl_min_ldt > DELETION_TIME_EPOCH && ttl_min_ldt <= i64::from(i32::MAX) - 1);
-        assert_eq!(ttl_min_ttl, long_ttl as u64);
-
-        // Explicit now_in_sec + ttl == i32::MAX (legacy MAX_DELETION_TIME + 1) falls back cleanly.
-        let at_limit_now = i64::from(i32::MAX) - 10;
-        let ttl_10 = 10i32.to_be_bytes();
-        assert!(
-            try_encode_partition_update(
-                &tpl,
-                &[
-                    BoundParam::Value(&pk_bytes),
-                    BoundParam::Value(b"hello"),
-                    BoundParam::Value(&ttl_10),
-                ],
-                Some(TIMESTAMP_EPOCH + 1000),
-                Some(at_limit_now),
-            )
-            .unwrap()
-            .is_none()
-        );
-
-        // Tombstone cell on INSERT: liveness(8) + tombstone_cell(20) = 28, placeholder min_ldt > epoch.
-        let (_, null_payload, _, _) = try_encode_partition_update(
-            &tpl,
-            &[
-                BoundParam::Value(&pk_bytes),
-                BoundParam::Null,
-                BoundParam::Unset,
-            ],
-            None,
-            None,
-        )
-        .unwrap()
-        .expect("should encode null cell tombstone");
-        let (null_data_size, _, null_min_ldt, _) = parse_header_stats(&null_payload);
-        assert_eq!(null_data_size, 28);
-        assert!(null_min_ldt > DELETION_TIME_EPOCH + 1000);
     }
 }

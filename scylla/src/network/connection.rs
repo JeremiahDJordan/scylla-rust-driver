@@ -18,17 +18,12 @@ use crate::frame::protocol_features::ProtocolFeatures;
 use crate::frame::request::CqlRequestKind;
 use crate::frame::request::options::{self, Options};
 use crate::frame::request::register::Register;
-use crate::frame::request::trie_mutation::{TrieMutation, TrieMutationEntry};
 use crate::frame::response::authenticate::Authenticate;
 use crate::frame::response::result::{ResultMetadata, TableSpec};
 use crate::frame::response::{self, error};
 use crate::frame::response::{Error, Response};
 use crate::frame::segment::{self, EnvelopeAssembler, SegmentEncoder};
-use crate::frame::trie::{
-    BoundParam, TRIE_MUTATION_FLAG_HAS_CLIENT_TIMESTAMP, TRIE_MUTATION_FLAG_LOGGED_BATCH,
-    try_encode_partition_update,
-};
-use crate::frame::types::{RawValue, SerialConsistency};
+use crate::frame::types::SerialConsistency;
 use crate::frame::{
     self, FrameParams, SerializedRequest,
     request::{self, SerializableRequest, batch, execute, query},
@@ -243,19 +238,6 @@ pub(crate) struct ConnectionFeatures {
     shard_aware_port: Option<u16>,
     protocol_features: ProtocolFeatures,
     host_id: Option<Uuid>,
-}
-
-impl ConnectionFeatures {
-    pub(crate) fn is_to_scylladb(&self) -> bool {
-        let proto_features = &self.protocol_features;
-        proto_features.lwt_optimization_meta_bit_mask.is_some()
-            || self.shard_info.is_some()
-            || self.shard_aware_port.is_some()
-            || proto_features.rate_limit_error.is_some()
-            || proto_features.tablets_v1_supported
-            || proto_features.tablets_v2_supported
-            || proto_features.scylla_metadata_id_supported
-    }
 }
 
 struct TaskResponse {
@@ -871,7 +853,15 @@ impl Connection {
         }
 
         let response = raw_prepared.into_response();
-        previous_prepared.update_trie_write_template(response.trie_write_template);
+
+        // A recreated table may keep the result metadata id but change the key columns the
+        // TRIE_ROWS layout describes, so the layout is fetched again with metadata.
+        let current_metadata = previous_prepared.get_current_result_metadata();
+        if current_metadata.trie_layout().is_some() {
+            previous_prepared.update_current_result_metadata(Arc::new(
+                current_metadata.as_ref().clone().with_trie_layout(None),
+            ));
+        }
 
         if response.result_metadata.id().is_none() {
             return Ok(());
@@ -1103,6 +1093,12 @@ impl Connection {
             // be able to deserialize them.
             if statement_metadata.col_count() == 0 {
                 false
+            } else if self.features.protocol_features.is_trie_format_enabled()
+                && statement_metadata.trie_layout().is_none()
+            {
+                // A TRIE_ROWS response without result metadata carries no layout either, so the
+                // layout must first come with metadata, and be cached with it.
+                false
             } else {
                 // If the cached metadata has some columns, and we do have the extension, then
                 // we can safely skip result metadata. Server will send it if our current metadata id is wrong.
@@ -1131,7 +1127,7 @@ impl Connection {
                 (_, false) => None,
                 // Extension is enabled, but we are not using cached metadata!
                 // See definition of `skip_metadata`: this can happen if cached result metadata
-                // has 0 columns.
+                // has 0 columns, or lacks the TRIE_ROWS layout on a TRIE_FORMAT connection.
                 // We must send an id, and we have basically 2 options:
                 //  1. Id from current result metadata (or empty if not present)
                 //  2. Empty id
@@ -1193,7 +1189,6 @@ impl Connection {
         // `Unprepared` doesn't keep this loop going. The error of the second
         // attempt is returned, like any other error.
         let mut reprepared = false;
-        let mut disable_trie_for_attempt = false;
         loop {
             // Scoped, so that the response is not kept in this future's state
             // while repreparing.
@@ -1208,80 +1203,25 @@ impl Connection {
                     .calculate_cached_metadata_params(prepared_statement, &current_result_metadata);
 
                 // Serialized before sending, so that the frame is not kept in this
-                // future's state. ExecutionProfile sets a default serial_consistency
-                // for LWTs on every call, whereas the server only attaches a
-                // TrieWriteTemplate to non-conditional statements; gating on the
-                // template and !is_confirmed_lwt preserves LWT semantics while
-                // allowing TRIE_MUTATION on ordinary writes.
-                let trie_request = if !disable_trie_for_attempt
-                    && self.features.protocol_features.is_trie_format_enabled()
-                    && !prepared_statement.is_confirmed_lwt()
-                    && let Some(tpl) = prepared_statement.get_trie_write_template()
-                {
-                    let params: Vec<BoundParam<'_>> = args
-                        .values
-                        .iter()
-                        .map(|rv| match rv {
-                            RawValue::Value(b) => BoundParam::Value(b),
-                            RawValue::Null => BoundParam::Null,
-                            RawValue::Unset => BoundParam::Unset,
-                        })
-                        .collect();
-                    match try_encode_partition_update(&tpl, &params, timestamp, None) {
-                        Ok(Some((_raw_pk, payload, uses_client_ts, effective_ts))) => {
-                            let flags = if uses_client_ts {
-                                TRIE_MUTATION_FLAG_HAS_CLIENT_TIMESTAMP
-                            } else {
-                                0
-                            };
-                            let entry = TrieMutationEntry {
-                                statement_id: prepared_statement.get_id().as_ref(),
-                                template_schema_fingerprint: tpl.template_schema_fingerprint,
-                                table_id: tpl.table_id,
-                                trie_partition_update_bytes: &payload,
-                            };
-                            let msg = TrieMutation {
-                                consistency: args.consistency,
-                                flags,
-                                default_timestamp: if uses_client_ts { effective_ts } else { None },
-                                now_in_sec: None,
-                                serial_consistency: None,
-                                entries: std::slice::from_ref(&entry),
-                            };
-                            Some(self.serialize_request(
-                                &msg,
-                                true,
-                                prepared_statement.config.tracing,
-                            )?)
-                        }
-                        Ok(None) | Err(_) => None,
-                    }
-                } else {
-                    None
-                };
-                let sent_trie_mutation = trie_request.is_some();
-
-                let request = match trie_request {
-                    Some(req) => req,
-                    None => self.serialize_request(
-                        &execute::Execute {
-                            id: prepared_statement.get_id().as_ref().into(),
-                            result_metadata_id: result_metadata_id.map(Into::into),
-                            parameters: query::QueryParameters {
-                                consistency: args.consistency,
-                                serial_consistency: args.serial_consistency,
-                                values: Cow::Borrowed(args.values),
-                                page_size: args.page_size.map(Into::into),
-                                timestamp,
-                                skip_metadata,
-                                paging_state: args.paging_state.clone(),
-                            },
-                            tablet_version_block,
+                // future's state.
+                let request = self.serialize_request(
+                    &execute::Execute {
+                        id: prepared_statement.get_id().as_ref().into(),
+                        result_metadata_id: result_metadata_id.map(Into::into),
+                        parameters: query::QueryParameters {
+                            consistency: args.consistency,
+                            serial_consistency: args.serial_consistency,
+                            values: Cow::Borrowed(args.values),
+                            page_size: args.page_size.map(Into::into),
+                            timestamp,
+                            skip_metadata,
+                            paging_state: args.paging_state.clone(),
                         },
-                        true,
-                        prepared_statement.config.tracing,
-                    )?,
-                };
+                        tablet_version_block,
+                    },
+                    true,
+                    prepared_statement.config.tracing,
+                )?;
 
                 let task_response = self.router_handle.send_request(request).await?;
                 let mut query_response =
@@ -1308,18 +1248,6 @@ impl Connection {
                 }
 
                 Self::handle_result_metadata_new_id(prepared_statement, &query_response);
-
-                // If TRIE_MUTATION is rejected by the server (e.g. protocol/validation rejection
-                // or repeated Unprepared after reprepare), fall back once to standard EXECUTE.
-                if sent_trie_mutation
-                    && let Response::Error(frame::response::Error { error, .. }) =
-                        &query_response.response
-                    && (matches!(error, DbError::Invalid | DbError::ProtocolError)
-                        || (reprepared && matches!(error, DbError::Unprepared { .. })))
-                {
-                    disable_trie_for_attempt = true;
-                    continue;
-                }
 
                 // Any response other than `Unprepared` is the result.
                 let Response::Error(frame::response::Error {
@@ -1400,62 +1328,6 @@ impl Connection {
             }
         };
 
-        let get_timestamp_from_gen = || {
-            self.config
-                .timestamp_generator
-                .as_ref()
-                .map(|generator| generator.next_timestamp())
-        };
-        let timestamp = batch.get_timestamp().or_else(get_timestamp_from_gen);
-
-        // Try CEP-57 TRIE_MUTATION batch path when TRIE_FORMAT is negotiated on this connection,
-        // batch is non-counter, every statement is prepared as a non-LWT write with a valid
-        // TrieWriteTemplate, and no two entries target the same (table_id, raw_pk).
-        // ExecutionProfile carries a default serial_consistency for LWTs, so eligibility is gated
-        // on !is_confirmed_lwt() and template presence rather than serial_consistency.is_none().
-        let can_try_trie_batch = self.features.protocol_features.is_trie_format_enabled()
-            && !batch.statements.is_empty()
-            && batch.get_type() != batch::BatchType::Counter
-            && batch.statements.iter().all(|s| match s {
-                BatchStatement::PreparedStatement(ps) => {
-                    !ps.is_confirmed_lwt() && ps.get_trie_write_template().is_some()
-                }
-                BatchStatement::Query(_) => false,
-            });
-
-        // Pre-serialize batch values if we may try TRIE_MUTATION so we can retry cleanly on Unprepared.
-        let trie_batch_serialized_values: Option<Vec<SerializedValues>> = if can_try_trie_batch {
-            let mut v_iter = values.batch_values_iter();
-            let mut svs = Vec::with_capacity(batch.statements.len());
-            let mut ok = true;
-            for stmt in &batch.statements {
-                if let BatchStatement::PreparedStatement(ps) = stmt {
-                    let ctx = RowSerializationContext::from_prepared(ps.get_prepared_metadata());
-                    let mut had_next = true;
-                    match SerializedValues::from_closure(|w| match v_iter.serialize_next(&ctx, w) {
-                        Some(res) => res,
-                        None => {
-                            had_next = false;
-                            Ok(())
-                        }
-                    }) {
-                        Ok((sv, ())) if had_next => svs.push(sv),
-                        _ => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-            }
-            if ok && v_iter.skip_next().is_none() {
-                Some(svs)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
         let contexts = batch.statements.iter().map(|bs| match bs {
             BatchStatement::Query(_) => RowSerializationContext::empty(),
             BatchStatement::PreparedStatement(ps) => {
@@ -1464,6 +1336,14 @@ impl Connection {
         });
 
         let values = RawBatchValuesAdapter::new(values, contexts);
+
+        let get_timestamp_from_gen = || {
+            self.config
+                .timestamp_generator
+                .as_ref()
+                .map(|generator| generator.next_timestamp())
+        };
+        let timestamp = batch.get_timestamp().or_else(get_timestamp_from_gen);
 
         // On a connection that negotiated TABLETS_ROUTING_V2, the server
         // requires a routing hint on every BATCH.
@@ -1493,52 +1373,18 @@ impl Connection {
                 BatchStatement::Query(_) => None,
             });
 
-        let mut disable_trie_batch = false;
-        let mut reprepared_ids: HashSet<Bytes> = HashSet::new();
         loop {
             // Scoped, so that the response is not kept in this future's state
             // while repreparing.
             let statement_id = {
-                let maybe_trie_req = if !disable_trie_batch
-                    && let Some(ref svs) = trie_batch_serialized_values
-                {
-                    Self::try_build_trie_batch_request(self, batch, svs, consistency, timestamp)?
-                } else {
-                    None
-                };
-                let sent_trie_batch = maybe_trie_req.is_some();
-
-                let mut query_response = match maybe_trie_req {
-                    Some(req) => {
-                        let task_resp = self.router_handle.send_request(req).await?;
-                        self.parse_task_response(task_resp, None)?
-                    }
-                    None => self
-                        .send_request(&batch_frame, true, batch.config.tracing, None)
-                        .await
-                        .map_err(RequestAttemptError::from)?,
-                };
+                let mut query_response = self
+                    .send_request(&batch_frame, true, batch.config.tracing, None)
+                    .await
+                    .map_err(RequestAttemptError::from)?;
 
                 match query_response.response {
                     Response::Error(err) => match err.error {
-                        DbError::Unprepared { statement_id } => {
-                            if !reprepared_ids.insert(statement_id.clone()) {
-                                if sent_trie_batch {
-                                    disable_trie_batch = true;
-                                    continue;
-                                }
-                                return Err(frame::response::Error {
-                                    error: DbError::Unprepared { statement_id },
-                                    reason: err.reason,
-                                }
-                                .into());
-                            }
-                            statement_id
-                        }
-                        DbError::Invalid | DbError::ProtocolError if sent_trie_batch => {
-                            disable_trie_batch = true;
-                            continue;
-                        }
+                        DbError::Unprepared { statement_id } => statement_id,
                         _ => return Err(err.into()),
                     },
                     Response::Result(_) => {
@@ -1576,127 +1422,21 @@ impl Connection {
                 "Connection::batch: got DbError::Unprepared - repreparing statement with id {:?}",
                 statement_id
             );
-            let matching_stmts: Vec<&PreparedStatement> = batch
-                .statements
-                .iter()
-                .filter_map(|s| match s {
-                    BatchStatement::PreparedStatement(s) if *s.get_id() == statement_id => Some(s),
-                    _ => None,
-                })
-                .collect();
-            if matching_stmts.is_empty() {
+            let Some(prepared_statement) = batch.statements.iter().find_map(|s| match s {
+                BatchStatement::PreparedStatement(s) if *s.get_id() == statement_id => Some(s),
+                _ => None,
+            }) else {
                 return Err(RequestAttemptError::RepreparedIdMissingInBatch);
-            }
+            };
             // Repreparing is rare, so it is boxed to keep its state out of every
             // request's future.
-            Box::pin(self.reprepare(matching_stmts[0].get_statement(), matching_stmts[0])).await?;
-            let refreshed = matching_stmts[0].get_trie_write_template();
-            for other in &matching_stmts[1..] {
-                other.update_trie_write_template(refreshed.clone());
-            }
+            Box::pin(self.reprepare(prepared_statement.get_statement(), prepared_statement))
+                .await?;
         }
     }
 
     /// Returns the unprepared statements of the batch that have values, which
     /// have to be prepared before sending the batch.
-    fn try_build_trie_batch_request(
-        &self,
-        batch: &Batch,
-        svs: &[SerializedValues],
-        consistency: Consistency,
-        timestamp: Option<i64>,
-    ) -> Result<Option<SerializedRequest>, RequestAttemptError> {
-        let mut seen_table_pks: HashSet<(Uuid, Vec<u8>)> =
-            HashSet::with_capacity(batch.statements.len());
-        let mut encoded: Vec<(&[u8], i64, Uuid, Vec<u8>)> =
-            Vec::with_capacity(batch.statements.len());
-        let mut batch_uses_client_ts: Option<bool> = None;
-        let mut batch_effective_ts: Option<i64> = None;
-
-        for (stmt, sv) in batch.statements.iter().zip(svs.iter()) {
-            let BatchStatement::PreparedStatement(ps) = stmt else {
-                return Ok(None);
-            };
-            let Some(tpl) = ps.get_trie_write_template() else {
-                return Ok(None);
-            };
-            let params: Vec<BoundParam<'_>> = sv
-                .iter()
-                .map(|rv| match rv {
-                    RawValue::Value(b) => BoundParam::Value(b),
-                    RawValue::Null => BoundParam::Null,
-                    RawValue::Unset => BoundParam::Unset,
-                })
-                .collect();
-            let Ok(Some((raw_pk, payload, uses_client_ts, effective_ts))) =
-                try_encode_partition_update(&tpl, &params, timestamp, None)
-            else {
-                return Ok(None);
-            };
-            if !seen_table_pks.insert((tpl.table_id, raw_pk)) {
-                return Ok(None);
-            }
-            match batch_uses_client_ts {
-                None => {
-                    batch_uses_client_ts = Some(uses_client_ts);
-                    batch_effective_ts = effective_ts;
-                }
-                Some(prev) => {
-                    if prev != uses_client_ts
-                        || (uses_client_ts && batch_effective_ts != effective_ts)
-                    {
-                        return Ok(None);
-                    }
-                }
-            }
-            encoded.push((
-                ps.get_id().as_ref(),
-                tpl.template_schema_fingerprint,
-                tpl.table_id,
-                payload,
-            ));
-        }
-
-        if encoded.is_empty() {
-            return Ok(None);
-        }
-
-        let uses_client_ts = batch_uses_client_ts.unwrap_or(false);
-        let mut flags = 0;
-        if uses_client_ts {
-            flags |= TRIE_MUTATION_FLAG_HAS_CLIENT_TIMESTAMP;
-        }
-        if batch.get_type() == batch::BatchType::Logged {
-            flags |= TRIE_MUTATION_FLAG_LOGGED_BATCH;
-        }
-        let entries: Vec<TrieMutationEntry<'_>> = encoded
-            .iter()
-            .map(|(id, fp, tid, payload)| TrieMutationEntry {
-                statement_id: id,
-                template_schema_fingerprint: *fp,
-                table_id: *tid,
-                trie_partition_update_bytes: payload.as_slice(),
-            })
-            .collect();
-        let msg = TrieMutation {
-            consistency,
-            flags,
-            default_timestamp: if uses_client_ts {
-                batch_effective_ts
-            } else {
-                None
-            },
-            now_in_sec: None,
-            serial_consistency: None,
-            entries: &entries,
-        };
-        Ok(Some(self.serialize_request(
-            &msg,
-            true,
-            batch.config.tracing,
-        )?))
-    }
-
     fn batch_statements_to_prepare(batch: &Batch, values: impl BatchValues) -> HashSet<&str> {
         let mut to_prepare = HashSet::<&str>::new();
         let mut values_iter = values.batch_values_iter();
@@ -2468,7 +2208,15 @@ impl Connection {
     }
 
     pub(crate) fn is_to_scylladb(&self) -> bool {
-        self.features.is_to_scylladb()
+        let features = &self.features;
+        let proto_features = &features.protocol_features;
+        proto_features.lwt_optimization_meta_bit_mask.is_some()
+            || features.shard_info.is_some()
+            || features.shard_aware_port.is_some()
+            || proto_features.rate_limit_error.is_some()
+            || proto_features.tablets_v1_supported
+            || proto_features.tablets_v2_supported
+            || proto_features.scylla_metadata_id_supported
     }
 
     pub(crate) fn tablets_v2_supported(&self) -> bool {
@@ -2724,9 +2472,7 @@ async fn open_connection_with_version(
     // Parse nonstandard protocol extensions.
     let mut protocol_features = ProtocolFeatures::parse_from_supported(&supported.options);
     protocol_features.protocol_version = protocol_version;
-    if !config.trie_format_enabled || protocol_version < ProtocolVersion::V5 {
-        protocol_features.trie_format_version = 0;
-    }
+    protocol_features.trie_format_enabled &= config.trie_format_enabled;
 
     // At the beginning, Connection assumes no sharding and no protocol extensions;
     // now that we know them, let's turn them on in the driver.
@@ -4455,6 +4201,7 @@ mod tests {
         .await;
     }
 
+    /// [`fake_v5_server`] answering OPTIONS with `supported_body`.
     async fn fake_v5_server_with_supported(
         listener: tokio::net::TcpListener,
         supported_body: Vec<u8>,
@@ -4482,7 +4229,7 @@ mod tests {
             received.lock().unwrap().push((false, header[4], body));
             let stream = [header[2], header[3]];
             match header[4] {
-                // OPTIONS: return configured SUPPORTED body.
+                // OPTIONS
                 0x05 => writer
                     .write_all(&envelope(stream, 0x06, &supported_body))
                     .await
@@ -4735,163 +4482,6 @@ mod tests {
         server.abort();
     }
 
-    #[test]
-    fn trie_format_feature_does_not_mark_connection_as_scylladb() {
-        let mut features = super::ConnectionFeatures::default();
-        features.protocol_features.protocol_version = super::ProtocolVersion::V5;
-        for version in [1, 2] {
-            features.protocol_features.trie_format_version = version;
-            assert!(!features.is_to_scylladb());
-        }
-    }
-
-    #[tokio::test]
-    async fn v5_trie_mutation_dispatches_opcode_17_with_default_serial_consistency() {
-        use crate::frame::trie::vint::{write_signed_vint, write_unsigned_vint_u32};
-        use crate::statement::batch::{Batch, BatchType};
-        use crate::statement::prepared::PreparedStatement;
-
-        setup_tracing();
-        let (listener, endpoint) = v5_listener().await;
-        let received = Arc::new(std::sync::Mutex::new(Vec::new()));
-
-        // SUPPORTED map: {"TRIE_FORMAT": ["1"]}
-        let mut supported = Vec::new();
-        wire::write_short(1, &mut supported);
-        wire::write_string("TRIE_FORMAT", &mut supported).unwrap();
-        wire::write_short(1, &mut supported);
-        wire::write_string("1", &mut supported).unwrap();
-
-        // PREPARED response for INSERT INTO ks.t (pk int, v text) VALUES (?, ?) with flag 0x10
-        let prepared = {
-            let mut p = 4_i32.to_be_bytes().to_vec(); // RESULT kind = PREPARED (4)
-            wire::write_short_bytes(b"ins_stmt_id", &mut p).unwrap();
-            wire::write_short_bytes(b"res_meta_id", &mut p).unwrap();
-            // Prepared metadata: flags = GLOBAL_TABLES_SPEC (0x01) | HAS_TRIE_WRITE_TEMPLATE (0x10)
-            wire::write_int(0x0011, &mut p);
-            wire::write_int(2, &mut p); // col_count = 2
-            wire::write_int(1, &mut p); // pk_count = 1
-            wire::write_short(0, &mut p); // pk_index[0] = 0
-            wire::write_string("ks", &mut p).unwrap();
-            wire::write_string("t", &mut p).unwrap();
-            wire::write_string("pk", &mut p).unwrap();
-            wire::write_short(0x0009, &mut p); // INT
-            wire::write_string("v", &mut p).unwrap();
-            wire::write_short(0x000D, &mut p); // VARCHAR
-            // TrieWriteTemplate v1
-            p.push(1); // version
-            p.extend_from_slice(&[0x11; 16]); // table_id
-            p.extend_from_slice(&42_i64.to_be_bytes()); // fingerprint
-            p.push(0); // STMT_INSERT
-            write_unsigned_vint_u32(0, &mut p); // default_ttl
-            p.push(0); // PARTITIONER_MURMUR3
-            write_signed_vint(-1, &mut p); // timestamp_bind_index
-            write_signed_vint(-1, &mut p); // ttl_bind_index
-            write_unsigned_vint_u32(1, &mut p); // pk_count
-            wire::write_short(0x0009, &mut p); // INT
-            write_signed_vint(0, &mut p); // pk_bind_index[0]
-            write_unsigned_vint_u32(0, &mut p); // ck_count
-            write_unsigned_vint_u32(0, &mut p); // ck_bind_count
-            write_unsigned_vint_u32(1, &mut p); // col_count
-            p.push(0); // regular, non-deletion
-            wire::write_string("v", &mut p).unwrap();
-            write_unsigned_vint_u32(0, &mut p); // trie_col_id
-            write_signed_vint(1, &mut p); // bind_index
-            p.push(crate::frame::trie::COMPLEX_NONE);
-            wire::write_short(0x000D, &mut p); // VARCHAR
-            // Result metadata: NO_METADATA (0x04), col_count = 0
-            wire::write_int(0x0004, &mut p);
-            wire::write_int(0, &mut p);
-            p
-        };
-
-        let server = tokio::spawn(fake_v5_server_with_supported(
-            listener,
-            supported,
-            (0x02, Vec::new()), // READY
-            Duration::ZERO,
-            move |opcode, _body| match opcode {
-                0x09 => (0x08, prepared.clone()), // PREPARE -> RESULT::PREPARED
-                0x11 => (0x08, 1_i32.to_be_bytes().to_vec()), // TRIE_MUTATION -> RESULT::VOID
-                opcode => {
-                    panic!("expected PREPARE (0x09) or TRIE_MUTATION (0x11), got 0x{opcode:02x}")
-                }
-            },
-            Arc::clone(&received),
-        ));
-
-        let mut cfg = v5_config();
-        cfg.trie_format_enabled = true;
-        let (connection, _) = open_connection(&endpoint, None, &cfg).await.unwrap();
-        assert_eq!(connection.features.protocol_features.trie_format_version, 1);
-
-        let stmt: PreparedStatement = connection
-            .prepare(&Statement::new("INSERT INTO ks.t (pk, v) VALUES (?, ?)"))
-            .await
-            .unwrap();
-        assert!(stmt.get_trie_write_template().is_some());
-
-        let mut vals = SerializedValues::new();
-        vals.add_value(&7_i32, &ColumnType::Native(NativeType::Int))
-            .unwrap();
-        vals.add_value(&"hello", &ColumnType::Native(NativeType::Text))
-            .unwrap();
-
-        // Single write with Some(LocalSerial) (matching latte/ExecutionProfile default) must send opcode 17.
-        connection
-            .execute_raw_with_consistency(&super::ExecuteArgs {
-                prepared_statement: &stmt,
-                values: &vals,
-                consistency: crate::statement::Consistency::One,
-                serial_consistency: Some(crate::statement::SerialConsistency::LocalSerial),
-                page_size: None,
-                paging_state: &crate::response::PagingState::start(),
-                tablet_block_hint: 0,
-            })
-            .await
-            .unwrap();
-
-        // Unlogged batch write with Some(LocalSerial) must also send opcode 17.
-        let mut batch = Batch::new(BatchType::Unlogged);
-        batch.append_statement(stmt.clone());
-        connection
-            .batch_with_consistency(
-                &batch,
-                ((7_i32, "world"),),
-                crate::statement::Consistency::One,
-                Some(crate::statement::SerialConsistency::LocalSerial),
-                super::batch::BatchRoutingHint::without_routing_statement(),
-            )
-            .await
-            .unwrap();
-
-        // Logged batch write must also serialize TRIE_MUTATION_FLAG_LOGGED_BATCH and send opcode 17.
-        let mut logged_batch = Batch::new(BatchType::Logged);
-        logged_batch.append_statement(stmt.clone());
-        connection
-            .batch_with_consistency(
-                &logged_batch,
-                ((8_i32, "logged"),),
-                crate::statement::Consistency::One,
-                Some(crate::statement::SerialConsistency::LocalSerial),
-                super::batch::BatchRoutingHint::without_routing_statement(),
-            )
-            .await
-            .unwrap();
-
-        let trie_mut_count = received
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|r| r.0 && r.1 == 0x11)
-            .count();
-        assert_eq!(
-            trie_mut_count, 3,
-            "Single write, unlogged batch, and logged batch should dispatch TRIE_MUTATION (opcode 0x11) despite default serial_consistency"
-        );
-        server.abort();
-    }
-
     fn trie_format_supported_body(versions: Option<&[&str]>) -> Vec<u8> {
         let mut supported = Vec::new();
         match versions {
@@ -4923,18 +4513,20 @@ mod tests {
             handle,
             Arc::clone(&received),
         ));
-        let mut cfg = v5_config();
-        cfg.trie_format_enabled = trie_format_enabled;
-        let (connection, _) = open_connection(&endpoint, None, &cfg).await.unwrap();
+        let config = HostConnectionConfig {
+            trie_format_enabled,
+            ..v5_config()
+        };
+        let (connection, _) = open_connection(&endpoint, None, &config).await.unwrap();
         (connection, received, server)
     }
 
-    /// Opens a connection to a server advertising `advertised` and returns the negotiated
-    /// `TRIE_FORMAT` version and the value sent in STARTUP.
+    /// Opens a connection to a server advertising `advertised` and returns whether
+    /// `TRIE_FORMAT` was negotiated and the value sent in STARTUP.
     async fn negotiate_trie_format(
         advertised: Option<&[&str]>,
         trie_format_enabled: bool,
-    ) -> (u8, Option<String>) {
+    ) -> (bool, Option<String>) {
         let (connection, received, server) =
             open_trie_connection(advertised, trie_format_enabled, |opcode, _| {
                 panic!("unexpected opcode {opcode}")
@@ -4948,42 +4540,59 @@ mod tests {
             .map(|r| r.2.clone())
             .unwrap();
         server.abort();
+        assert!(!connection.is_to_scylladb());
         let mut options = types::read_string_map(&mut startup.as_slice()).unwrap();
         (
-            connection.features.protocol_features.trie_format_version,
+            connection
+                .features
+                .protocol_features
+                .is_trie_format_enabled(),
             options.remove("TRIE_FORMAT"),
         )
     }
 
     #[tokio::test]
-    async fn trie_format_negotiates_highest_advertised_version() {
+    async fn trie_format_1_negotiated_when_advertised_and_enabled() {
         setup_tracing();
-        let two = Some("2".to_string());
         let one = Some("1".to_string());
         assert_eq!(
-            negotiate_trie_format(Some(&["1", "2"]), true).await,
-            (2, two.clone())
+            negotiate_trie_format(Some(&["1"]), true).await,
+            (true, one.clone())
         );
-        assert_eq!(negotiate_trie_format(Some(&["2"]), true).await, (2, two));
-        assert_eq!(negotiate_trie_format(Some(&["1"]), true).await, (1, one));
-        assert_eq!(negotiate_trie_format(None, true).await, (0, None));
         assert_eq!(
-            negotiate_trie_format(Some(&["1", "2"]), false).await,
-            (0, None)
+            negotiate_trie_format(Some(&["1", "2"]), true).await,
+            (true, one)
+        );
+        assert_eq!(
+            negotiate_trie_format(Some(&["2"]), true).await,
+            (false, None)
+        );
+        assert_eq!(negotiate_trie_format(None, true).await, (false, None));
+        assert_eq!(
+            negotiate_trie_format(Some(&["1"]), false).await,
+            (false, None)
         );
     }
 
-    /// RESULT::TRIE_ROWS for `(pk int PRIMARY KEY, v int)` holding `pks`, one multi-partition
-    /// segment whose row order reverses the trie order. Returns the body and the `(pk, v)`
-    /// rows in that order.
-    fn reversed_trie_rows_result(pks: &[i32]) -> (Vec<u8>, Vec<(i32, i32)>) {
-        use crate::frame::trie::byte_comparable::{
+    /// RESULT::TRIE_ROWS of `(pk int PRIMARY KEY, v int, w int)` holding `pks` with
+    /// `v = pk * 10` and `w = pk * 100`, for a projection of `pk` and the first
+    /// `columns.len() - 1` of `v, w`, in one multi-partition segment. With `reverse_order`
+    /// the segment's row order reverses the trie order. Result metadata `flags` `NO_METADATA`
+    /// leaves out metadata and layout. Returns the body and the rows in result order.
+    fn trie_rows_result(
+        columns: &[&str],
+        flags: i32,
+        new_id: Option<&[u8]>,
+        pks: &[i32],
+        reverse_order: bool,
+    ) -> (Vec<u8>, Vec<Vec<i32>>) {
+        use scylla_cql::frame::trie::byte_comparable::{
             encode_clustering, encode_murmur3_decorated_key, encode_unsigned_varint,
         };
-        use crate::frame::trie::on_disk_trie::{TrieWriteEntry, write_deletion_aware_trie};
-        use crate::frame::trie::vint::{write_unsigned_vint, write_unsigned_vint_u32};
-        use crate::frame::trie::{
-            LAYOUT_VERSION_1, SEGMENT_FLAG_HAS_ROW_ORDER, SOURCE_PK_COMP, SOURCE_REGULAR_SIMPLE,
+        use scylla_cql::frame::trie::on_disk_trie::{TrieWriteEntry, write_deletion_aware_trie};
+        use scylla_cql::frame::trie::vint::write_unsigned_vint_u32;
+        use scylla_cql::frame::trie::{
+            SEGMENT_FLAG_HAS_ROW_ORDER, SOURCE_PK_COMP, SOURCE_REGULAR_SIMPLE,
         };
 
         let mut entries = Vec::new();
@@ -4991,11 +4600,14 @@ mod tests {
             let dk = encode_murmur3_decorated_key(&pk.to_be_bytes());
             let mut row_key = dk.clone();
             row_key.extend(encode_clustering(&[], &[]).unwrap());
-            let mut cell_key = row_key.clone();
-            encode_unsigned_varint(0, &mut cell_key);
-            let mut cell = vec![9, 0, 0];
-            cell.extend((pk * 10).to_be_bytes());
-            for (key, payload) in [(dk, vec![6]), (row_key, vec![8]), (cell_key, cell)] {
+            let mut row = vec![(dk, vec![6]), (row_key.clone(), vec![8])];
+            for (trie_col, value) in [(0, pk * 10), (1, pk * 100)] {
+                let mut cell_key = row_key.clone();
+                encode_unsigned_varint(trie_col, &mut cell_key);
+                // Cell tag, flags, timestamp delta, value.
+                row.push((cell_key, [&[9, 0, 0][..], &value.to_be_bytes()].concat()));
+            }
+            for (key, payload) in row {
                 entries.push(TrieWriteEntry {
                     key,
                     descent_payload: Some(payload),
@@ -5004,76 +4616,199 @@ mod tests {
             }
         }
         let trie_bytes = write_deletion_aware_trie(&entries, &[]);
-        let mut trie_order = pks.to_vec();
-        trie_order.sort_by_key(|pk| encode_murmur3_decorated_key(&pk.to_be_bytes()));
-
-        let mut b = 6_i32.to_be_bytes().to_vec(); // RESULT kind = TRIE_ROWS
-        wire::write_int(0x0001, &mut b); // GLOBAL_TABLES_SPEC
-        wire::write_int(2, &mut b);
-        wire::write_string("ks", &mut b).unwrap();
-        wire::write_string("t", &mut b).unwrap();
-        for name in ["pk", "v"] {
-            wire::write_string(name, &mut b).unwrap();
-            wire::write_short(0x0009, &mut b); // INT
+        let mut result_order = pks.to_vec();
+        result_order.sort_by_key(|pk| encode_murmur3_decorated_key(&pk.to_be_bytes()));
+        if reverse_order {
+            result_order.reverse();
         }
-        b.push(LAYOUT_VERSION_1);
-        b.push(0); // Murmur3
-        write_unsigned_vint_u32(1, &mut b);
-        wire::write_short(0x0009, &mut b); // INT
-        write_unsigned_vint_u32(0, &mut b);
-        write_unsigned_vint_u32(2, &mut b);
-        for kind in [SOURCE_PK_COMP, SOURCE_REGULAR_SIMPLE] {
-            b.push(kind);
+
+        let mut b = 0x40_i32.to_be_bytes().to_vec(); // RESULT kind = TRIE_ROWS
+        let no_metadata = flags & 0x0004 != 0;
+        wire::write_int(flags | if no_metadata { 0 } else { 0x0001 }, &mut b);
+        wire::write_int(columns.len() as i32, &mut b);
+        if !no_metadata {
+            if let Some(id) = new_id {
+                wire::write_short_bytes(id, &mut b).unwrap();
+            }
+            wire::write_string("ks", &mut b).unwrap();
+            wire::write_string("t", &mut b).unwrap();
+            for name in columns {
+                wire::write_string(name, &mut b).unwrap();
+                wire::write_short(0x0009, &mut b); // INT
+            }
+            b.push(0); // Murmur3
+            write_unsigned_vint_u32(1, &mut b);
+            wire::write_short(0x0009, &mut b); // INT
             write_unsigned_vint_u32(0, &mut b);
+            write_unsigned_vint_u32(columns.len() as u32, &mut b);
+            b.push(SOURCE_PK_COMP);
+            write_unsigned_vint_u32(0, &mut b);
+            b.extend(std::iter::repeat_n(
+                SOURCE_REGULAR_SIMPLE,
+                columns.len() - 1,
+            ));
         }
         write_unsigned_vint_u32(1, &mut b); // segments
-        b.push(SEGMENT_FLAG_HAS_ROW_ORDER);
+        b.push(if reverse_order {
+            SEGMENT_FLAG_HAS_ROW_ORDER
+        } else {
+            0
+        });
         write_unsigned_vint_u32(pks.len() as u32, &mut b);
-        b.extend([0, 0, 0]); // encoding stats
-        write_unsigned_vint_u32(0, &mut b); // static map
-        write_unsigned_vint_u32(1, &mut b); // regular map: 0 -> 0
-        write_unsigned_vint_u32(0, &mut b);
-        write_unsigned_vint_u32(0, &mut b);
-        write_unsigned_vint(trie_bytes.len() as u64, &mut b);
         write_unsigned_vint_u32(trie_bytes.len() as u32, &mut b);
         b.extend_from_slice(&trie_bytes);
-        for idx in (0..pks.len() as u32).rev() {
-            write_unsigned_vint_u32(idx, &mut b);
+        if reverse_order {
+            for idx in (0..pks.len() as u32).rev() {
+                write_unsigned_vint_u32(idx, &mut b);
+            }
         }
-        let rows = trie_order.iter().rev().map(|&pk| (pk, pk * 10)).collect();
+        let rows = result_order
+            .iter()
+            .map(|&pk| [pk, pk * 10, pk * 100][..columns.len()].to_vec())
+            .collect();
         (b, rows)
     }
 
-    #[tokio::test]
-    async fn row_ordered_trie_rows_rejected_unless_trie_format_2() {
-        setup_tracing();
-        let (body, expected) = reversed_trie_rows_result(&[1, 2, 3, 4]);
-        for advertised in [&["1", "2"][..], &["1"][..]] {
-            let body = body.clone();
-            let (connection, _received, server) =
-                open_trie_connection(Some(advertised), true, move |opcode, _| match opcode {
-                    0x07 => (0x08, body.clone()),
-                    opcode => panic!("unexpected opcode {opcode}"),
-                })
-                .await;
-            let result = connection
-                .query_unpaged(&Statement::new("SELECT pk, v FROM ks.t"))
-                .await;
-            if connection.features.protocol_features.trie_format_version == 2 {
-                let rows: Vec<(i32, i32)> = result
-                    .unwrap()
-                    .into_rows_result()
-                    .unwrap()
-                    .rows::<(i32, i32)>()
-                    .unwrap()
-                    .collect::<Result<_, _>>()
-                    .unwrap();
-                assert_eq!(rows, expected);
-            } else {
-                let err = result.unwrap_err().to_string();
-                assert!(err.contains("requires TRIE_FORMAT=2"), "{err}");
-            }
-            server.abort();
+    fn int_rows(response: crate::response::QueryResponse) -> Vec<Vec<i32>> {
+        let rows = response
+            .into_non_error_query_response()
+            .unwrap()
+            .into_query_result_with_unknown_coordinator()
+            .unwrap()
+            .into_rows_result()
+            .unwrap();
+        match rows.column_specs().len() {
+            2 => rows
+                .rows::<(i32, i32)>()
+                .unwrap()
+                .map(|r| r.map(|(a, b)| vec![a, b]))
+                .collect::<Result<_, _>>()
+                .unwrap(),
+            3 => rows
+                .rows::<(i32, i32, i32)>()
+                .unwrap()
+                .map(|r| r.map(|(a, b, c)| vec![a, b, c]))
+                .collect::<Result<_, _>>()
+                .unwrap(),
+            n => panic!("unexpected column count {n}"),
         }
+    }
+
+    #[tokio::test]
+    async fn trie_rows_with_row_order_on_trie_format_1() {
+        setup_tracing();
+        let (body, expected) = trie_rows_result(&["pk", "v"], 0, None, &[1, 2, 3, 4], true);
+        let (connection, _received, server) =
+            open_trie_connection(Some(&["1"]), true, move |opcode, _| match opcode {
+                0x07 => (0x08, body.clone()),
+                opcode => panic!("unexpected opcode {opcode}"),
+            })
+            .await;
+        let response = connection
+            .query_raw_unpaged(&Statement::new("SELECT pk, v FROM ks.t"))
+            .await
+            .unwrap();
+        assert_eq!(int_rows(response), expected);
+        server.abort();
+    }
+
+    /// On a TRIE_FORMAT connection, EXECUTE skips result metadata only once the TRIE_ROWS
+    /// layout is cached with the statement's result metadata, and a METADATA_CHANGED
+    /// response replaces both.
+    #[tokio::test]
+    async fn trie_rows_layout_is_cached_with_result_metadata() {
+        setup_tracing();
+        let pks = [1, 2, 3];
+        let prepared = {
+            let mut p = 4_i32.to_be_bytes().to_vec();
+            wire::write_short_bytes(b"stmt", &mut p).unwrap();
+            wire::write_short_bytes(b"A", &mut p).unwrap();
+            // Bind metadata: no variables.
+            for value in [0x0001, 0, 0] {
+                wire::write_int(value, &mut p);
+            }
+            wire::write_string("ks", &mut p).unwrap();
+            wire::write_string("t", &mut p).unwrap();
+            wire::write_int(0x0001, &mut p);
+            wire::write_int(2, &mut p);
+            wire::write_string("ks", &mut p).unwrap();
+            wire::write_string("t", &mut p).unwrap();
+            for column in ["pk", "v"] {
+                wire::write_string(column, &mut p).unwrap();
+                wire::write_short(0x0009, &mut p);
+            }
+            p
+        };
+        // Per EXECUTE: whether it skips metadata, the result metadata id it sends, and the
+        // response with its rows. The third response reports metadata of `w` added to the table.
+        type Step = (bool, &'static [u8], (Vec<u8>, Vec<Vec<i32>>));
+        let steps: Vec<Step> = vec![
+            (
+                false,
+                b"",
+                trie_rows_result(&["pk", "v"], 0x0008, Some(b"A"), &pks, false),
+            ),
+            (
+                true,
+                b"A",
+                trie_rows_result(&["pk", "v"], 0x0004, None, &pks, false),
+            ),
+            (
+                true,
+                b"A",
+                trie_rows_result(&["pk", "v", "w"], 0x0008, Some(b"B"), &pks, false),
+            ),
+            (
+                true,
+                b"B",
+                trie_rows_result(&["pk", "v", "w"], 0x0004, None, &pks, false),
+            ),
+        ];
+        let responses: Vec<Vec<u8>> = steps.iter().map(|s| s.2.0.clone()).collect();
+        let expectations: Vec<(bool, Vec<u8>)> =
+            steps.iter().map(|s| (s.0, s.1.to_vec())).collect();
+        let (connection, _received, server) = open_trie_connection(Some(&["1"]), true, {
+            let mut executes = 0;
+            move |opcode, body| match opcode {
+                0x09 => (0x08, prepared.clone()),
+                0x0A => {
+                    let (expected_skip, expected_id) = &expectations[executes];
+                    let mut body = body;
+                    wire::read_short_bytes(&mut body).unwrap();
+                    let id = wire::read_short_bytes(&mut body).unwrap();
+                    // Consistency, then the [int] flags.
+                    let skip_metadata = body[2 + 3] & 0x02 != 0;
+                    assert_eq!(
+                        (skip_metadata, id),
+                        (*expected_skip, expected_id.as_slice()),
+                        "EXECUTE {executes}"
+                    );
+                    executes += 1;
+                    (0x08, responses[executes - 1].clone())
+                }
+                opcode => panic!("unexpected opcode {opcode}"),
+            }
+        })
+        .await;
+        let statement = connection
+            .prepare(&Statement::new("SELECT * FROM ks.t"))
+            .await
+            .unwrap();
+        for (step, (_, _, (_, expected))) in steps.iter().enumerate() {
+            let response = connection
+                .execute_raw_with_consistency(&super::ExecuteArgs {
+                    prepared_statement: &statement,
+                    values: &SerializedValues::new(),
+                    consistency: crate::statement::Consistency::One,
+                    serial_consistency: None,
+                    page_size: None,
+                    paging_state: &crate::response::PagingState::start(),
+                    tablet_block_hint: 0,
+                })
+                .await
+                .unwrap();
+            assert_eq!(&int_rows(response), expected, "EXECUTE {step}");
+        }
+        server.abort();
     }
 }

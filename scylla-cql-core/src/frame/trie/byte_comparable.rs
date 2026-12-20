@@ -1168,34 +1168,6 @@ fn read_collection_oss50(
 
 // ---- Partition Key / DecoratedKey / Clustering / CellPath ----
 
-pub fn pack_partition_key(components: &[&[u8]]) -> Result<Vec<u8>, String> {
-    if components.len() == 1 {
-        if components[0].len() > usize::from(u16::MAX) {
-            return Err("Partition key exceeds 64 KiB limit".to_string());
-        }
-        return Ok(components[0].to_vec());
-    }
-    let mut total = 0usize;
-    for c in components {
-        if c.len() > usize::from(u16::MAX) {
-            return Err("Composite partition key component exceeds 64 KiB limit".to_string());
-        }
-        total = total
-            .checked_add(c.len() + 3)
-            .ok_or_else(|| "Composite partition key size overflow".to_string())?;
-    }
-    if total > usize::from(u16::MAX) {
-        return Err("Composite partition key exceeds 64 KiB limit".to_string());
-    }
-    let mut out = Vec::with_capacity(total);
-    for c in components {
-        out.extend_from_slice(&(c.len() as u16).to_be_bytes());
-        out.extend_from_slice(c);
-        out.push(0);
-    }
-    Ok(out)
-}
-
 pub fn unpack_partition_key(raw_pk: &[u8], component_count: usize) -> Result<Vec<&[u8]>, String> {
     if component_count == 1 {
         return Ok(vec![raw_pk]);

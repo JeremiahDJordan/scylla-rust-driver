@@ -8,7 +8,6 @@ pub mod prepare;
 pub mod query;
 pub mod register;
 pub mod startup;
-pub mod trie_mutation;
 
 use batch::BatchTypeParseError;
 use thiserror::Error;
@@ -56,8 +55,6 @@ pub enum RequestOpcode {
     Batch = 0x0D,
     /// See [CqlRequestKind::AuthResponse].
     AuthResponse = 0x0F,
-    /// See [CqlRequestKind::TrieMutation].
-    TrieMutation = 0x11,
 }
 
 impl TryFrom<u8> for RequestOpcode {
@@ -73,7 +70,6 @@ impl TryFrom<u8> for RequestOpcode {
             0x0B => Ok(Self::Register),
             0x0D => Ok(Self::Batch),
             0x0F => Ok(Self::AuthResponse),
-            0x11 => Ok(Self::TrieMutation),
             _ => Err(TryFromPrimitiveError::new("RequestOpcode", value)),
         }
     }

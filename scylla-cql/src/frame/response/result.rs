@@ -3,7 +3,6 @@
 use crate::deserialize::result::{RawRowIterator, TypedRowIterator};
 use crate::deserialize::row::DeserializeRow;
 use crate::deserialize::{FrameSlice, TypeCheckError};
-use crate::frame::ProtocolVersion;
 use crate::frame::frame_errors::CustomTypeParseError;
 use crate::frame::frame_errors::{
     ColumnSpecParseError, ColumnSpecParseErrorKind, CqlResultParseError, CqlTypeParseError,
@@ -15,22 +14,18 @@ use crate::frame::protocol_features::ProtocolFeatures;
 use crate::frame::request::query::PagingStateResponse;
 use crate::frame::response::event::SchemaChangeEvent;
 use crate::frame::trie::byte_comparable::ClusteringComponent;
-use crate::frame::trie::vint::{
-    EncodingStats, read_signed_vint, read_unsigned_vint, read_unsigned_vint_u32,
-};
+use crate::frame::trie::vint::read_unsigned_vint_u32;
 use crate::frame::trie::{
-    COMPLEX_NONE, LAYOUT_VERSION_1, PREPARED_FLAG_HAS_TRIE_WRITE_TEMPLATE, ProjectionSlot,
-    SEGMENT_FLAG_HAS_ROW_ORDER, SEGMENT_FLAG_SINGLE_PARTITION, SEGMENT_FLAGS_KNOWN,
-    SOURCE_REGULAR_COMPLEX, SOURCE_REGULAR_SIMPLE, SOURCE_STATIC_COMPLEX, TEMPLATE_VERSION_1,
-    TrieColumnBinding, TrieLayoutDescriptor, TrieRowsStorage, TrieSegment, TrieWriteTemplate,
+    COMPLEX_NONE, ProjectionSlot, SEGMENT_FLAG_HAS_COLUMN_REMAP, SEGMENT_FLAG_HAS_ROW_ORDER,
+    SEGMENT_FLAG_SINGLE_PARTITION, SEGMENT_FLAGS_KNOWN, SOURCE_CK_COMP, SOURCE_PK_COMP,
+    SOURCE_REGULAR_COMPLEX, SOURCE_REGULAR_SIMPLE, SOURCE_STATIC_COMPLEX, TrieLayoutDescriptor,
+    TrieRowsStorage, TrieSegment,
 };
 use crate::frame::types;
 use bytes::Bytes;
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 use std::{result::Result as StdResult, str};
-use uuid::Uuid;
 
 /// Represents a CQL `RESULT::SetKeyspace` response.
 #[derive(Debug)]
@@ -52,8 +47,6 @@ pub struct Prepared {
     /// Metadata about the result set which will be returned
     /// by the server when the prepared statement is executed.
     pub result_metadata: ResultMetadata<'static>,
-    /// Optional CEP-57 write template attached when `PreparedMetadata` flag `0x10` is set.
-    pub trie_write_template: Option<Arc<TrieWriteTemplate>>,
 }
 
 /// Represents a CQL `RESULT::SchemaChange` response,
@@ -126,6 +119,9 @@ pub struct ResultMetadata<'a> {
     // parsing. The parsed `Vec`s have exact capacity, so converting doesn't
     // reallocate.
     col_specs: Box<[ColumnSpec<'a>]>,
+    // CEP-57 `TRIE_ROWS` layout for these result columns, kept with the metadata cached
+    // in a prepared statement so that responses without metadata can be decoded.
+    trie_layout: Option<Arc<TrieLayoutDescriptor>>,
 }
 
 impl<'a> ResultMetadata<'a> {
@@ -146,6 +142,20 @@ impl<'a> ResultMetadata<'a> {
         &self.col_specs
     }
 
+    /// Retrieves the CEP-57 `TRIE_ROWS` layout cached with this metadata, if any.
+    #[inline]
+    pub fn trie_layout(&self) -> Option<&Arc<TrieLayoutDescriptor>> {
+        self.trie_layout.as_ref()
+    }
+
+    /// Returns this metadata with the given CEP-57 `TRIE_ROWS` layout attached.
+    pub fn with_trie_layout(self, trie_layout: Option<Arc<TrieLayoutDescriptor>>) -> Self {
+        Self {
+            trie_layout,
+            ..self
+        }
+    }
+
     /// Creates a new mock empty [ResultMetadata] with 0 columns.
     /// Used only for testing purposes.
     // Preferred to implementing Default, because users shouldn't be encouraged to create
@@ -156,6 +166,7 @@ impl<'a> ResultMetadata<'a> {
             id: None,
             col_count: 0,
             col_specs: Box::default(),
+            trie_layout: None,
         }
     }
 
@@ -168,6 +179,7 @@ impl<'a> ResultMetadata<'a> {
                 .into_iter()
                 .map(|spec| spec.into_owned())
                 .collect(),
+            trie_layout: self.trie_layout,
         }
     }
 }
@@ -420,7 +432,7 @@ impl DeserializedMetadataAndRawRows {
         TypedRowIterator::new(raw)
     }
 
-    /// Returns the backing `TRIE_ROWS` storage if this response was received as `RESULT::TrieRows (6)`.
+    /// Returns the backing `TRIE_ROWS` storage if this response was received as `RESULT::TrieRows (0x40)`.
     pub fn trie_rows(&self) -> Option<&Arc<TrieRowsStorage>> {
         self.trie_rows.as_ref()
     }
@@ -719,6 +731,7 @@ fn deser_result_metadata(
             id: None,
             col_count,
             col_specs: Box::default(),
+            trie_layout: None,
         }
     } else {
         deser_result_metadata_body_owned(buf, col_count, global_tables_spec, metadata_changed)?
@@ -809,8 +822,11 @@ impl DeserializedMetadataAndRawRows {
         Ok((rows, paging_state))
     }
 
-    /// Deserializes `RESULT:TrieRows (6)`: metadata, `TrieLayoutDescriptor`, and zero-copy
+    /// Deserializes `RESULT:TrieRows (0x40)`: metadata, `TrieLayoutDescriptor`, and zero-copy
     /// `TrieSegment` slices directly referencing the incoming frame `Bytes`.
+    ///
+    /// A response without metadata carries no layout either; the layout cached with the
+    /// statement's metadata is used instead.
     fn deserialize_trie_rows(
         mut frame: Bytes,
         cached_metadata: Option<&Arc<ResultMetadata<'static>>>,
@@ -824,16 +840,27 @@ impl DeserializedMetadataAndRawRows {
         } = types::parse_prefix(&mut frame, |buf| {
             ResultMetadataHeader::deserialize(buf, features)
         })?;
-        let no_metadata = matches!(metadata_presence, MetadataPresence::NoMetadata);
 
         let raw_metadata_and_rows_bytes_size = frame.len();
-        let (metadata_deserialized, trie_payload_bytes) = match cached_metadata {
-            Some(cached) if no_metadata => (
-                ResultMetadataHolder::SharedCached(Arc::clone(cached)),
-                frame,
-            ),
-            None if no_metadata => (ResultMetadataHolder::mock_empty(), frame),
-            Some(_) | None => {
+        let (metadata_deserialized, cached_layout, trie_payload_bytes) = match metadata_presence {
+            MetadataPresence::NoMetadata => {
+                let Some(cached) = cached_metadata else {
+                    return Err(ResultMetadataAndRowsCountParseError::TrieRowsParseError(
+                        "TRIE_ROWS without metadata, but no metadata is cached".to_string(),
+                    ));
+                };
+                let Some(layout) = cached.trie_layout() else {
+                    return Err(ResultMetadataAndRowsCountParseError::TrieRowsParseError(
+                        "TRIE_ROWS without metadata, but no TRIE_ROWS layout is cached".to_string(),
+                    ));
+                };
+                (
+                    ResultMetadataHolder::SharedCached(Arc::clone(cached)),
+                    Some(Arc::clone(layout)),
+                    frame,
+                )
+            }
+            MetadataPresence::JustMetadata | MetadataPresence::MetadataWithNewId => {
                 let metadata_changed =
                     matches!(metadata_presence, MetadataPresence::MetadataWithNewId);
                 let (metadata_container, remaining) =
@@ -850,12 +877,13 @@ impl DeserializedMetadataAndRawRows {
                     )?;
                 (
                     ResultMetadataHolder::SelfBorrowed(Box::new(metadata_container)),
+                    None,
                     remaining,
                 )
             }
         };
 
-        let storage = deser_trie_rows_body(&trie_payload_bytes, features)
+        let storage = deser_trie_rows_body(&trie_payload_bytes, cached_layout)
             .map_err(ResultMetadataAndRowsCountParseError::TrieRowsParseError)?;
         let rows_count = storage.total_row_count;
         let rows = Self {
@@ -902,6 +930,7 @@ fn deser_result_metadata_body_generic<'frame, 'result>(
         id: new_metadata_id,
         col_count,
         col_specs: col_specs.into_boxed_slice(),
+        trie_layout: None,
     })
 }
 
@@ -1002,17 +1031,6 @@ fn deser_prepared(
 
     let prepared_metadata =
         deser_prepared_metadata(buf).map_err(PreparedParseError::PreparedMetadataParseError)?;
-    let trie_write_template = if features.is_trie_format_enabled()
-        && features.protocol_version >= ProtocolVersion::V5
-        && (prepared_metadata.flags & PREPARED_FLAG_HAS_TRIE_WRITE_TEMPLATE) != 0
-    {
-        Some(Arc::new(
-            deser_trie_write_template(buf)
-                .map_err(PreparedParseError::TrieWriteTemplateParseError)?,
-        ))
-    } else {
-        None
-    };
     let (mut result_metadata, paging_state_response) = deser_result_metadata(buf, features)
         .map_err(PreparedParseError::ResultMetadataParseError)?;
     // It makes more sense to use the field from prepared, rather than from result metadata stored in prepared.
@@ -1030,7 +1048,6 @@ fn deser_prepared(
         id,
         prepared_metadata,
         result_metadata,
-        trie_write_template,
     })
 }
 
@@ -1041,15 +1058,6 @@ fn read_u8_trie(buf: &mut &[u8]) -> StdResult<u8, String> {
     let b = buf[0];
     *buf = &buf[1..];
     Ok(b)
-}
-
-fn read_i64_trie(buf: &mut &[u8]) -> StdResult<i64, String> {
-    if buf.len() < 8 {
-        return Err("Unexpected EOF reading i64".to_string());
-    }
-    let v = i64::from_be_bytes(buf[..8].try_into().unwrap());
-    *buf = &buf[8..];
-    Ok(v)
 }
 
 fn read_nonneg_i32_vint_trie(buf: &mut &[u8], label: &str) -> StdResult<usize, String> {
@@ -1080,12 +1088,6 @@ fn read_bounded_count_trie(
 }
 
 fn deser_trie_layout(buf: &mut &[u8]) -> StdResult<TrieLayoutDescriptor, String> {
-    let layout_version = read_u8_trie(buf)?;
-    if layout_version != LAYOUT_VERSION_1 {
-        return Err(format!(
-            "Unsupported TRIE_ROWS layout version: {layout_version}"
-        ));
-    }
     let partitioner_id = read_u8_trie(buf)?;
     if partitioner_id > 2 {
         return Err(format!("Unsupported partitioner id: {partitioner_id}"));
@@ -1108,21 +1110,24 @@ fn deser_trie_layout(buf: &mut &[u8]) -> StdResult<TrieLayoutDescriptor, String>
         });
     }
 
-    let slot_count = read_bounded_count_trie(buf, 2, "projectionSlots")?;
+    let slot_count = read_bounded_count_trie(buf, 1, "projectionSlots")?;
     let mut projection_slots = Vec::with_capacity(slot_count.min(256));
     for _ in 0..slot_count {
         let source_kind = read_u8_trie(buf)?;
-        let index = read_nonneg_i32_vint_trie(buf, "projectionSlot.index")?;
-        let (complex_kind, cell_path_type) =
-            if source_kind == SOURCE_STATIC_COMPLEX || source_kind == SOURCE_REGULAR_COMPLEX {
+        let (index, complex_kind, cell_path_type) = match source_kind {
+            SOURCE_PK_COMP | SOURCE_CK_COMP => (
+                read_nonneg_i32_vint_trie(buf, "projectionSlot.index")?,
+                COMPLEX_NONE,
+                None,
+            ),
+            SOURCE_STATIC_COMPLEX | SOURCE_REGULAR_COMPLEX => {
                 let ck = read_u8_trie(buf)?;
                 let pt = deser_type_owned(buf).map_err(|e| e.to_string())?;
-                (ck, Some(pt))
-            } else if source_kind <= SOURCE_REGULAR_SIMPLE {
-                (COMPLEX_NONE, None)
-            } else {
-                return Err(format!("Invalid projection source_kind: {source_kind}"));
-            };
+                (0, ck, Some(pt))
+            }
+            k if k <= SOURCE_REGULAR_SIMPLE => (0, COMPLEX_NONE, None),
+            _ => return Err(format!("Invalid projection source_kind: {source_kind}")),
+        };
         projection_slots.push(ProjectionSlot {
             source_kind,
             index,
@@ -1132,7 +1137,6 @@ fn deser_trie_layout(buf: &mut &[u8]) -> StdResult<TrieLayoutDescriptor, String>
     }
 
     Ok(TrieLayoutDescriptor {
-        layout_version,
         partitioner_id,
         partition_key_types,
         clustering_components,
@@ -1140,13 +1144,40 @@ fn deser_trie_layout(buf: &mut &[u8]) -> StdResult<TrieLayoutDescriptor, String>
     })
 }
 
+/// Reads `count` `(trieColId, resultSlot)` pairs of a segment column remap.
+fn deser_trie_column_map(
+    buf: &mut &[u8],
+    slot_count: usize,
+    label: &str,
+) -> StdResult<Vec<(usize, usize)>, String> {
+    let count = read_bounded_count_trie(buf, 2, label)?;
+    let mut map = Vec::with_capacity(count);
+    for _ in 0..count {
+        let trie_col_id = read_nonneg_i32_vint_trie(buf, "trieColId")?;
+        let result_slot = read_nonneg_i32_vint_trie(buf, "resultSlot")?;
+        if result_slot >= slot_count {
+            return Err(format!(
+                "{label} result slot {result_slot} out of range for {slot_count} projection slots"
+            ));
+        }
+        map.push((trie_col_id, result_slot));
+    }
+    Ok(map)
+}
+
+/// Deserializes the `TRIE_ROWS` layout (unless `cached_layout` is given, for responses without
+/// metadata) and segments.
 fn deser_trie_rows_body(
     payload: &Bytes,
-    features: &ProtocolFeatures,
+    cached_layout: Option<Arc<TrieLayoutDescriptor>>,
 ) -> StdResult<TrieRowsStorage, String> {
     let mut buf: &[u8] = payload.as_ref();
-    let layout = deser_trie_layout(&mut buf)?;
-    let segment_count = read_bounded_count_trie(&mut buf, 9, "segments")?;
+    let layout = match cached_layout {
+        Some(layout) => layout,
+        None => Arc::new(deser_trie_layout(&mut buf)?),
+    };
+    let slot_count = layout.projection_slots.len();
+    let segment_count = read_bounded_count_trie(&mut buf, 3, "segments")?;
     let mut segments = Vec::with_capacity(segment_count.min(256));
 
     for _ in 0..segment_count {
@@ -1157,12 +1188,6 @@ fn deser_trie_rows_body(
             ));
         }
         let has_row_order = (segment_flags & SEGMENT_FLAG_HAS_ROW_ORDER) != 0;
-        if has_row_order && !features.supports_ordered_trie_rows() {
-            return Err(format!(
-                "TRIE_ROWS row order requires TRIE_FORMAT=2, negotiated TRIE_FORMAT={}",
-                features.trie_format_version
-            ));
-        }
         if has_row_order && segment_count != 1 {
             return Err(format!(
                 "TRIE_ROWS row order requires exactly one segment, got {segment_count}"
@@ -1181,37 +1206,16 @@ fn deser_trie_rows_body(
             None
         };
 
-        let min_timestamp = read_signed_vint(&mut buf)?;
-        let min_local_deletion_time = read_signed_vint(&mut buf)?;
-        let min_ttl_u32 = read_unsigned_vint_u32(&mut buf)?;
-        if min_ttl_u32 > i32::MAX as u32 {
-            return Err(format!("minTTL out of i32 range: {min_ttl_u32}"));
-        }
-        let min_ttl = min_ttl_u32 as i32;
-        let encoding_stats = EncodingStats {
-            min_timestamp,
-            min_local_deletion_time,
-            min_ttl,
-        };
+        let (static_column_map, regular_column_map) =
+            if (segment_flags & SEGMENT_FLAG_HAS_COLUMN_REMAP) != 0 {
+                (
+                    deser_trie_column_map(&mut buf, slot_count, "staticColumnMap")?,
+                    deser_trie_column_map(&mut buf, slot_count, "regularColumnMap")?,
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
 
-        let static_count = read_bounded_count_trie(&mut buf, 2, "staticColumns")?;
-        let mut static_trie_to_layout = HashMap::with_capacity(static_count.min(256));
-        for _ in 0..static_count {
-            let trie_id = read_nonneg_i32_vint_trie(&mut buf, "staticTrieId")?;
-            let layout_id = read_nonneg_i32_vint_trie(&mut buf, "staticLayoutId")?;
-            static_trie_to_layout.insert(trie_id, layout_id);
-        }
-
-        let regular_count = read_bounded_count_trie(&mut buf, 2, "regularColumns")?;
-        let mut regular_trie_to_layout = HashMap::with_capacity(regular_count.min(256));
-        for _ in 0..regular_count {
-            let trie_id = read_nonneg_i32_vint_trie(&mut buf, "regularTrieId")?;
-            let layout_id = read_nonneg_i32_vint_trie(&mut buf, "regularLayoutId")?;
-            regular_trie_to_layout.insert(trie_id, layout_id);
-        }
-
-        let live_trie_root_pos = usize::try_from(read_unsigned_vint(&mut buf)?)
-            .map_err(|_| "liveTrieRootPos out of usize range".to_string())?;
         let trie_len = read_bounded_count_trie(&mut buf, 1, "liveTrieBytes")?;
         let trie_slice = &buf[..trie_len];
         buf = &buf[trie_len..];
@@ -1226,10 +1230,8 @@ fn deser_trie_rows_body(
             segment_flags,
             segment_row_count,
             single_partition_key,
-            encoding_stats,
-            static_trie_to_layout,
-            regular_trie_to_layout,
-            live_trie_root_pos,
+            static_column_map,
+            regular_column_map,
             live_trie_bytes,
             row_order,
         });
@@ -1262,111 +1264,6 @@ fn deser_trie_row_order(buf: &mut &[u8], row_count: usize) -> StdResult<Vec<u32>
     Ok(order)
 }
 
-fn deser_trie_write_template(buf: &mut &[u8]) -> StdResult<TrieWriteTemplate, String> {
-    let template_version = read_u8_trie(buf)?;
-    if template_version != TEMPLATE_VERSION_1 {
-        return Err(format!(
-            "Unsupported TrieWriteTemplate version: {template_version}"
-        ));
-    }
-    if buf.len() < 16 {
-        return Err("Truncated tableId in TrieWriteTemplate".to_string());
-    }
-    let table_id = Uuid::from_slice(&buf[..16]).map_err(|e| e.to_string())?;
-    *buf = &buf[16..];
-
-    let template_schema_fingerprint = read_i64_trie(buf)?;
-    let statement_kind = read_u8_trie(buf)?;
-    let default_ttl_u32 = read_unsigned_vint_u32(buf)?;
-    if default_ttl_u32 > i32::MAX as u32 {
-        return Err(format!("defaultTtl out of i32 range: {default_ttl_u32}"));
-    }
-    let default_ttl = default_ttl_u32 as i32;
-    let partitioner_id = read_u8_trie(buf)?;
-    let timestamp_bind_index = i32::try_from(read_signed_vint(buf)?)
-        .map_err(|_| "timestampBindIndex out of i32 range".to_string())?;
-    let ttl_bind_index = i32::try_from(read_signed_vint(buf)?)
-        .map_err(|_| "ttlBindIndex out of i32 range".to_string())?;
-
-    let pk_count = read_bounded_count_trie(buf, 3, "pkTypes")?;
-    let mut pk_types = Vec::with_capacity(pk_count.min(64));
-    let mut pk_bind_indexes = Vec::with_capacity(pk_count.min(64));
-    for _ in 0..pk_count {
-        pk_types.push(deser_type_owned(buf).map_err(|e| e.to_string())?);
-        pk_bind_indexes.push(
-            i32::try_from(read_signed_vint(buf)?)
-                .map_err(|_| "pkBindIndex out of i32 range".to_string())?,
-        );
-    }
-
-    let ck_count = read_bounded_count_trie(buf, 3, "ckComponents")?;
-    let mut ck_components = Vec::with_capacity(ck_count.min(64));
-    for _ in 0..ck_count {
-        let base_type = deser_type_owned(buf).map_err(|e| e.to_string())?;
-        let reversed = read_u8_trie(buf)? != 0;
-        ck_components.push(ClusteringComponent {
-            base_type,
-            reversed,
-        });
-    }
-
-    let ck_bind_count = read_bounded_count_trie(buf, 1, "ckBindIndexes")?;
-    let mut ck_bind_indexes = Vec::with_capacity(ck_bind_count.min(64));
-    for _ in 0..ck_bind_count {
-        ck_bind_indexes.push(
-            i32::try_from(read_signed_vint(buf)?)
-                .map_err(|_| "ckBindIndex out of i32 range".to_string())?,
-        );
-    }
-
-    let col_count = read_bounded_count_trie(buf, 8, "columnBindings")?;
-    let mut column_bindings = Vec::with_capacity(col_count.min(256));
-    for _ in 0..col_count {
-        let flags = read_u8_trie(buf)?;
-        let is_static = (flags & 0x01) != 0;
-        let is_deletion = (flags & 0x02) != 0;
-        let column_name = types::read_string(buf)
-            .map_err(|e| e.to_string())?
-            .to_owned();
-        let trie_col_id = read_nonneg_i32_vint_trie(buf, "trieColId")?;
-        let bind_index = i32::try_from(read_signed_vint(buf)?)
-            .map_err(|_| "column bindIndex out of i32 range".to_string())?;
-        let complex_kind = read_u8_trie(buf)?;
-        let cell_path_type = if complex_kind != COMPLEX_NONE {
-            Some(deser_type_owned(buf).map_err(|e| e.to_string())?)
-        } else {
-            None
-        };
-        let value_type = deser_type_owned(buf).map_err(|e| e.to_string())?;
-        column_bindings.push(TrieColumnBinding {
-            column_name,
-            is_static,
-            trie_col_id,
-            bind_index,
-            complex_kind,
-            cell_path_type,
-            value_type,
-            is_deletion,
-        });
-    }
-
-    Ok(TrieWriteTemplate {
-        template_version,
-        table_id,
-        template_schema_fingerprint,
-        statement_kind,
-        default_ttl,
-        partitioner_id,
-        timestamp_bind_index,
-        ttl_bind_index,
-        pk_types,
-        pk_bind_indexes,
-        ck_components,
-        ck_bind_indexes,
-        column_bindings,
-    })
-}
-
 fn deser_schema_change(buf: &mut &[u8]) -> StdResult<SchemaChange, SchemaChangeEventParseError> {
     Ok(SchemaChange {
         event: SchemaChangeEvent::deserialize(buf)?,
@@ -1396,7 +1293,7 @@ impl Result {
                 0x0003 => SetKeyspace(deser_set_keyspace(&mut &*buf_bytes)?),
                 0x0004 => Prepared(deser_prepared(&mut &*buf_bytes, features)?),
                 0x0005 => SchemaChange(deser_schema_change(&mut &*buf_bytes)?),
-                0x0006 if features.is_trie_format_enabled() => {
+                0x0040 if features.is_trie_format_enabled() => {
                     Rows(DeserializedMetadataAndRawRows::deserialize_trie_rows(
                         buf_bytes,
                         cached_metadata,
@@ -1542,6 +1439,7 @@ mod test_utils {
                 id: None,
                 col_count,
                 col_specs: col_specs.into_boxed_slice(),
+                trie_layout: None,
             }
         }
 
@@ -1668,6 +1566,8 @@ mod tests {
     use bytes::BytesMut;
 
     use super::*;
+    use crate::frame::ProtocolVersion;
+    use crate::frame::trie::SOURCE_STATIC_SIMPLE;
 
     #[test]
     fn prepared_serialization_roundtrip() {
@@ -1697,7 +1597,6 @@ mod tests {
                 col_specs: vec![col_spec("a"), col_spec("b"), col_spec("c")],
             },
             result_metadata: ResultMetadata::new_for_test(1, vec![col_spec("d")]),
-            trie_write_template: None,
         };
 
         let pk_indexes = |metadata: &PreparedMetadata| {
@@ -1738,138 +1637,179 @@ mod tests {
         }
     }
 
-    #[test]
-    fn trie_rows_wire_deserialization_and_lending_iterator() {
-        use crate::deserialize::result::RawRowLendingIterator;
+    fn trie_features() -> ProtocolFeatures {
+        let mut features = ProtocolFeatures::default();
+        features.protocol_version = ProtocolVersion::V5;
+        features.trie_format_enabled = true;
+        features
+    }
+
+    fn metadata_of(cols: &[(&str, ColumnType<'static>)]) -> ResultMetadata<'static> {
+        ResultMetadata::new_for_test(
+            cols.len(),
+            cols.iter()
+                .map(|(name, typ)| {
+                    ColumnSpec::owned(
+                        (*name).to_owned(),
+                        typ.clone(),
+                        TableSpec::owned("ks".to_owned(), "t".to_owned()),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// Writes the `TrieLayoutDescriptor` of a Murmur3 table with an `int` partition key and, if
+    /// `with_ck`, an ascending `int` clustering key. `slots` are `(sourceKind, keyIndex)` pairs;
+    /// only key slots write their index.
+    fn write_int_table_layout(with_ck: bool, slots: &[(u8, u32)], frame: &mut Vec<u8>) {
+        use crate::frame::trie::vint::write_unsigned_vint_u32;
+
+        frame.push(0); // Murmur3
+        write_unsigned_vint_u32(1, frame);
+        types::write_short(0x0009, frame); // INT
+        if with_ck {
+            write_unsigned_vint_u32(1, frame);
+            types::write_short(0x0009, frame); // INT
+            frame.push(0); // ascending
+        } else {
+            write_unsigned_vint_u32(0, frame);
+        }
+        write_unsigned_vint_u32(slots.len() as u32, frame);
+        for &(kind, idx) in slots {
+            frame.push(kind);
+            if kind == SOURCE_PK_COMP || kind == SOURCE_CK_COMP {
+                write_unsigned_vint_u32(idx, frame);
+            }
+        }
+    }
+
+    /// Live trie of partition `pk = 42` of `(pk int, ck int, s text static, v int,
+    /// PRIMARY KEY (pk, ck))`: `s = 'static_val'` and rows `ck = 1, 2` with `v = ck * 100`.
+    fn static_regular_trie() -> Vec<u8> {
         use crate::frame::trie::byte_comparable::{
             ClusteringComponent, EXCLUDED, encode_clustering, encode_unsigned_varint,
         };
         use crate::frame::trie::on_disk_trie::{TrieWriteEntry, write_deletion_aware_trie};
-        use crate::frame::trie::vint::{
-            write_signed_vint, write_unsigned_vint, write_unsigned_vint_u32,
-        };
-        use crate::frame::trie::{
-            SEGMENT_FLAG_HAS_STATIC_ROW, SEGMENT_FLAG_REVERSED, SEGMENT_FLAG_SINGLE_PARTITION,
-            SOURCE_CK_COMP, SOURCE_PK_COMP, SOURCE_REGULAR_SIMPLE, SOURCE_STATIC_SIMPLE,
-        };
 
-        let col_spec = |name: &str, typ: ColumnType<'static>| {
-            ColumnSpec::owned(
-                name.to_owned(),
-                typ,
-                TableSpec::owned("ks".to_owned(), "t".to_owned()),
-            )
+        let entry = |key: Vec<u8>, payload: Vec<u8>| TrieWriteEntry {
+            key,
+            descent_payload: Some(payload),
+            ascent_payload: None,
         };
-        let metadata = ResultMetadata::new_for_test(
-            4,
-            vec![
-                col_spec("pk", ColumnType::Native(NativeType::Int)),
-                col_spec("ck", ColumnType::Native(NativeType::Int)),
-                col_spec("s", ColumnType::Native(NativeType::Text)),
-                col_spec("v", ColumnType::Native(NativeType::Int)),
-            ],
-        );
-
+        // Cell payload: tag 9, flags 0, timestamp delta 0, value.
+        let cell = |value: &[u8]| [&[9u8, 0, 0][..], value].concat();
         let ck_comps = vec![ClusteringComponent {
             base_type: ColumnType::Native(NativeType::Int),
             reversed: false,
         }];
-        let mut entries = vec![
-            TrieWriteEntry {
-                key: Vec::new(),
-                descent_payload: Some(vec![6]),
-                ascent_payload: None,
-            },
-            TrieWriteEntry {
-                key: vec![EXCLUDED],
-                descent_payload: Some(vec![8]),
-                ascent_payload: None,
-            },
-        ];
         let mut st_col = vec![EXCLUDED];
         encode_unsigned_varint(0, &mut st_col);
-        let mut st_payload = vec![9, 0, 0];
-        st_payload.extend_from_slice(b"static_val");
-        entries.push(TrieWriteEntry {
-            key: st_col,
-            descent_payload: Some(st_payload),
-            ascent_payload: None,
-        });
+        let mut entries = vec![
+            entry(Vec::new(), vec![6]),
+            entry(vec![EXCLUDED], vec![8]),
+            entry(st_col, cell(b"static_val")),
+        ];
         for ck in [1i32, 2i32] {
             let ck_key = encode_clustering(&ck_comps, &[Some(&ck.to_be_bytes())]).unwrap();
-            entries.push(TrieWriteEntry {
-                key: ck_key.clone(),
-                descent_payload: Some(vec![8]),
-                ascent_payload: None,
-            });
+            entries.push(entry(ck_key.clone(), vec![8]));
             let mut v_key = ck_key;
             encode_unsigned_varint(0, &mut v_key);
-            let mut v_payload = vec![9, 0, 0];
-            v_payload.extend_from_slice(&(ck * 100).to_be_bytes());
-            entries.push(TrieWriteEntry {
-                key: v_key,
-                descent_payload: Some(v_payload),
-                ascent_payload: None,
-            });
+            entries.push(entry(v_key, cell(&(ck * 100).to_be_bytes())));
         }
-        let trie_bytes = write_deletion_aware_trie(&entries, &[]);
+        write_deletion_aware_trie(&entries, &[])
+    }
 
-        // Build full RESULT::TRIE_ROWS (0x0006) wire frame.
+    type ColumnRemap<'a> = (&'a [(u32, u32)], &'a [(u32, u32)]);
+
+    /// RESULT::TRIE_ROWS of one reversed single-partition segment of `static_regular_trie`.
+    /// With `no_metadata` the frame carries neither result metadata nor the layout.
+    fn static_regular_trie_rows_frame(
+        metadata: &ResultMetadata<'_>,
+        no_metadata: bool,
+        slots: &[(u8, u32)],
+        remap: Option<ColumnRemap<'_>>,
+    ) -> Bytes {
+        use crate::frame::trie::vint::write_unsigned_vint_u32;
+        use crate::frame::trie::{
+            SEGMENT_FLAG_HAS_COLUMN_REMAP, SEGMENT_FLAG_HAS_STATIC_ROW, SEGMENT_FLAG_REVERSED,
+            SEGMENT_FLAG_SINGLE_PARTITION,
+        };
+
+        let trie_bytes = static_regular_trie();
         let mut frame = Vec::new();
-        types::write_int(0x0006, &mut frame);
-        metadata.serialize(&mut frame, false, true, None).unwrap();
-        // TrieLayoutDescriptor
-        frame.push(LAYOUT_VERSION_1);
-        frame.push(0); // Murmur3
-        write_unsigned_vint_u32(1, &mut frame);
-        types::write_short(0x0009, &mut frame); // INT
-        write_unsigned_vint_u32(1, &mut frame);
-        types::write_short(0x0009, &mut frame); // INT
-        frame.push(0); // asc
-        write_unsigned_vint_u32(4, &mut frame);
-        for (kind, idx) in [
-            (SOURCE_PK_COMP, 0u32),
-            (SOURCE_CK_COMP, 0),
-            (SOURCE_STATIC_SIMPLE, 0),
-            (SOURCE_REGULAR_SIMPLE, 0),
-        ] {
-            frame.push(kind);
-            write_unsigned_vint_u32(idx, &mut frame);
+        types::write_int(0x0040, &mut frame);
+        metadata
+            .serialize(&mut frame, no_metadata, true, None)
+            .unwrap();
+        if !no_metadata {
+            write_int_table_layout(true, slots, &mut frame);
         }
-        // 1 segment
-        write_unsigned_vint_u32(1, &mut frame);
-        frame.push(
-            SEGMENT_FLAG_SINGLE_PARTITION | SEGMENT_FLAG_REVERSED | SEGMENT_FLAG_HAS_STATIC_ROW,
-        );
-        write_unsigned_vint_u32(2, &mut frame);
+        write_unsigned_vint_u32(1, &mut frame); // segments
+        let mut flags =
+            SEGMENT_FLAG_SINGLE_PARTITION | SEGMENT_FLAG_REVERSED | SEGMENT_FLAG_HAS_STATIC_ROW;
+        if remap.is_some() {
+            flags |= SEGMENT_FLAG_HAS_COLUMN_REMAP;
+        }
+        frame.push(flags);
+        write_unsigned_vint_u32(2, &mut frame); // segmentRowCount
         write_unsigned_vint_u32(4, &mut frame);
         frame.extend_from_slice(&42i32.to_be_bytes());
-        write_signed_vint(EncodingStats::NO_STATS.min_timestamp, &mut frame);
-        write_signed_vint(EncodingStats::NO_STATS.min_local_deletion_time, &mut frame);
-        write_unsigned_vint_u32(0, &mut frame);
-        // static map: 0 -> 0
-        write_unsigned_vint_u32(1, &mut frame);
-        write_unsigned_vint_u32(0, &mut frame);
-        write_unsigned_vint_u32(0, &mut frame);
-        // regular map: 0 -> 0
-        write_unsigned_vint_u32(1, &mut frame);
-        write_unsigned_vint_u32(0, &mut frame);
-        write_unsigned_vint_u32(0, &mut frame);
-        // root pos + trie bytes
-        write_unsigned_vint(trie_bytes.len() as u64, &mut frame);
+        if let Some((static_map, regular_map)) = remap {
+            for map in [static_map, regular_map] {
+                write_unsigned_vint_u32(map.len() as u32, &mut frame);
+                for &(trie_col, slot) in map {
+                    write_unsigned_vint_u32(trie_col, &mut frame);
+                    write_unsigned_vint_u32(slot, &mut frame);
+                }
+            }
+        }
         write_unsigned_vint_u32(trie_bytes.len() as u32, &mut frame);
         frame.extend_from_slice(&trie_bytes);
+        Bytes::from(frame)
+    }
 
-        let mut features = ProtocolFeatures::default();
-        features.protocol_version = ProtocolVersion::V5;
-        features.trie_format_version = 1;
+    fn pk_ck_s_v_metadata() -> ResultMetadata<'static> {
+        metadata_of(&[
+            ("pk", ColumnType::Native(NativeType::Int)),
+            ("ck", ColumnType::Native(NativeType::Int)),
+            ("s", ColumnType::Native(NativeType::Text)),
+            ("v", ColumnType::Native(NativeType::Int)),
+        ])
+    }
 
-        let res = Result::deserialize(Bytes::from(frame), None, &features).unwrap();
+    const PK_CK_S_V_SLOTS: [(u8, u32); 4] = [
+        (SOURCE_PK_COMP, 0),
+        (SOURCE_CK_COMP, 0),
+        (SOURCE_STATIC_SIMPLE, 0),
+        (SOURCE_REGULAR_SIMPLE, 0),
+    ];
+
+    fn trie_rows_of(res: Result) -> DeserializedMetadataAndRawRows {
         let Result::Rows((rows, _paging)) = res else {
             panic!("Expected Result::Rows for TRIE_ROWS");
         };
-        assert_eq!(rows.rows_count(), 2);
         assert!(rows.trie_rows().is_some());
+        rows
+    }
+
+    fn trie_rows_error(res: StdResult<Result, CqlResultParseError>) -> String {
+        match res {
+            Err(CqlResultParseError::ResultMetadataParseError(
+                ResultMetadataAndRowsCountParseError::TrieRowsParseError(msg),
+            )) => msg,
+            other => panic!("unexpected result {other:?}"),
+        }
+    }
+
+    #[test]
+    fn trie_rows_wire_deserialization_and_lending_iterator() {
+        use crate::deserialize::result::RawRowLendingIterator;
+
+        let frame =
+            static_regular_trie_rows_frame(&pk_ck_s_v_metadata(), false, &PK_CK_S_V_SLOTS, None);
+        let rows = trie_rows_of(Result::deserialize(frame, None, &trie_features()).unwrap());
+        assert_eq!(rows.rows_count(), 2);
 
         // TypedRowIterator path
         let typed: Vec<(i32, i32, &str, i32)> = rows
@@ -1884,125 +1824,122 @@ mod tests {
 
         // RawRowLendingIterator (QueryPager) path
         let mut lending = RawRowLendingIterator::new(rows);
-        let mut r1 = lending.next().unwrap().unwrap();
-        assert_eq!(
-            r1.next().unwrap().unwrap().slice.unwrap().as_slice(),
-            &42i32.to_be_bytes()
-        );
-        assert_eq!(
-            r1.next().unwrap().unwrap().slice.unwrap().as_slice(),
-            &2i32.to_be_bytes()
-        );
-        assert_eq!(
-            r1.next().unwrap().unwrap().slice.unwrap().as_slice(),
-            b"static_val"
-        );
-        assert_eq!(
-            r1.next().unwrap().unwrap().slice.unwrap().as_slice(),
-            &200i32.to_be_bytes()
-        );
-        assert!(r1.next().is_none());
-        let mut r2 = lending.next().unwrap().unwrap();
-        assert_eq!(
-            r2.next().unwrap().unwrap().slice.unwrap().as_slice(),
-            &42i32.to_be_bytes()
-        );
-        assert_eq!(
-            r2.next().unwrap().unwrap().slice.unwrap().as_slice(),
-            &1i32.to_be_bytes()
-        );
-        assert_eq!(
-            r2.next().unwrap().unwrap().slice.unwrap().as_slice(),
-            b"static_val"
-        );
-        assert_eq!(
-            r2.next().unwrap().unwrap().slice.unwrap().as_slice(),
-            &100i32.to_be_bytes()
-        );
+        for (ck, v) in [(2i32, 200i32), (1, 100)] {
+            let mut row = lending.next().unwrap().unwrap();
+            let mut next = || {
+                row.next()
+                    .unwrap()
+                    .unwrap()
+                    .slice
+                    .unwrap()
+                    .as_slice()
+                    .to_vec()
+            };
+            assert_eq!(next(), 42i32.to_be_bytes());
+            assert_eq!(next(), ck.to_be_bytes());
+            assert_eq!(next(), b"static_val");
+            assert_eq!(next(), v.to_be_bytes());
+            assert!(row.next().is_none());
+        }
         assert!(lending.next().is_none());
     }
 
     #[test]
-    fn prepared_with_trie_write_template_wire_roundtrip_and_trie_mutation_size_hint() {
-        use crate::frame::request::SerializableRequest;
-        use crate::frame::request::trie_mutation::{TrieMutation, TrieMutationEntry};
-        use crate::frame::trie::vint::{write_signed_vint, write_unsigned_vint_u32};
-        use crate::frame::trie::{TEMPLATE_KIND_INSERT, TRIE_MUTATION_FLAG_HAS_CLIENT_TIMESTAMP};
-        use crate::frame::types::Consistency;
-
-        let table_id = Uuid::from_u128(0x01020304_0506_0708_090a_0b0c0d0e0f10);
-        let mut buf = Vec::new();
-        types::write_short_bytes(b"stmt_id", &mut buf).unwrap();
-        types::write_short_bytes(b"meta_id", &mut buf).unwrap();
-        // PreparedMetadata with flag 0x10 (HAS_TRIE_WRITE_TEMPLATE)
-        types::write_int(PREPARED_FLAG_HAS_TRIE_WRITE_TEMPLATE, &mut buf);
-        types::write_int(0, &mut buf); // col_count
-        types::write_int(0, &mut buf); // pk_count
-        // TrieWriteTemplate
-        buf.push(TEMPLATE_VERSION_1);
-        buf.extend_from_slice(table_id.as_bytes());
-        buf.extend_from_slice(&0x1122334455667788i64.to_be_bytes());
-        buf.push(TEMPLATE_KIND_INSERT);
-        write_unsigned_vint_u32(60, &mut buf);
-        buf.push(0); // Murmur3
-        write_signed_vint(-1, &mut buf); // tsBindIdx
-        write_signed_vint(-1, &mut buf); // ttlBindIdx
-        write_unsigned_vint_u32(1, &mut buf);
-        types::write_short(0x0009, &mut buf); // INT
-        write_signed_vint(0, &mut buf);
-        write_unsigned_vint_u32(0, &mut buf); // ck_components
-        write_unsigned_vint_u32(0, &mut buf); // ck_bind_indexes
-        write_unsigned_vint_u32(1, &mut buf); // col_bindings
-        buf.push(0); // regular, non-deletion
-        types::write_string("v", &mut buf).unwrap();
-        write_unsigned_vint_u32(0, &mut buf);
-        write_signed_vint(1, &mut buf);
-        buf.push(COMPLEX_NONE);
-        types::write_short(0x000D, &mut buf); // TEXT
-        // ResultMetadata (empty)
-        ResultMetadata::new_for_test(0, vec![])
-            .serialize(&mut buf, false, false, None)
-            .unwrap();
-
-        let mut features = ProtocolFeatures::default();
-        features.protocol_version = ProtocolVersion::V5;
-        features.trie_format_version = 1;
-        let prep = deser_prepared(&mut buf.as_slice(), &features).unwrap();
-        let tpl = prep
-            .trie_write_template
-            .expect("expected TrieWriteTemplate");
-        assert_eq!(tpl.table_id, table_id);
-        assert_eq!(tpl.default_ttl, 60);
-        assert_eq!(tpl.column_bindings.len(), 1);
-        assert_eq!(tpl.column_bindings[0].column_name, "v");
-
-        // TrieMutation serialization + size hint + V4 rejection
-        let entry = TrieMutationEntry {
-            statement_id: b"stmt_id",
-            template_schema_fingerprint: tpl.template_schema_fingerprint,
-            table_id,
-            trie_partition_update_bytes: &[1, 2, 3, 4, 5],
-        };
-        let req = TrieMutation {
-            consistency: Consistency::LocalQuorum,
-            flags: TRIE_MUTATION_FLAG_HAS_CLIENT_TIMESTAMP,
-            default_timestamp: Some(1_700_000_000_000_000),
-            now_in_sec: None,
-            serial_consistency: None,
-            entries: std::slice::from_ref(&entry),
-        };
-        let mut out = Vec::new();
-        req.serialize_for_version(ProtocolVersion::V5, &mut out)
+    fn trie_rows_column_remap_maps_duplicate_projections() {
+        // SELECT v, pk, v, s
+        let metadata = metadata_of(&[
+            ("v", ColumnType::Native(NativeType::Int)),
+            ("pk", ColumnType::Native(NativeType::Int)),
+            ("v", ColumnType::Native(NativeType::Int)),
+            ("s", ColumnType::Native(NativeType::Text)),
+        ]);
+        let slots = [
+            (SOURCE_REGULAR_SIMPLE, 0),
+            (SOURCE_PK_COMP, 0),
+            (SOURCE_REGULAR_SIMPLE, 0),
+            (SOURCE_STATIC_SIMPLE, 0),
+        ];
+        let remap: ColumnRemap<'_> = (&[(0, 3)], &[(0, 0), (0, 2)]);
+        let frame = static_regular_trie_rows_frame(&metadata, false, &slots, Some(remap));
+        let rows = trie_rows_of(Result::deserialize(frame, None, &trie_features()).unwrap());
+        let typed: Vec<(i32, i32, i32, &str)> = rows
+            .rows_iter::<(i32, i32, i32, &str)>()
+            .unwrap()
+            .collect::<StdResult<Vec<_>, _>>()
             .unwrap();
         assert_eq!(
-            req.serialized_size_hint_for_version(ProtocolVersion::V5),
-            (out.len(), Some(out.len()))
+            typed,
+            vec![(200, 42, 200, "static_val"), (100, 42, 100, "static_val")]
         );
-        let mut v4_out = Vec::new();
+    }
+
+    #[test]
+    fn trie_rows_rejects_column_remap_slot_out_of_range() {
+        let remap: ColumnRemap<'_> = (&[], &[(0, 4)]);
+        let frame = static_regular_trie_rows_frame(
+            &pk_ck_s_v_metadata(),
+            false,
+            &PK_CK_S_V_SLOTS,
+            Some(remap),
+        );
+        let msg = trie_rows_error(Result::deserialize(frame, None, &trie_features()));
         assert!(
-            req.serialize_for_version(ProtocolVersion::V4, &mut v4_out)
-                .is_err()
+            msg.contains("regularColumnMap result slot 4 out of range for 4 projection slots"),
+            "{msg}"
         );
+    }
+
+    #[test]
+    fn trie_rows_without_metadata_uses_layout_cached_with_metadata() {
+        let metadata = pk_ck_s_v_metadata();
+        let full = static_regular_trie_rows_frame(&metadata, false, &PK_CK_S_V_SLOTS, None);
+        let rows = trie_rows_of(Result::deserialize(full, None, &trie_features()).unwrap());
+        let layout = Arc::clone(&rows.trie_rows().unwrap().layout);
+        let cached = Arc::new(metadata.clone().with_trie_layout(Some(layout)));
+
+        let skipped = static_regular_trie_rows_frame(&metadata, true, &PK_CK_S_V_SLOTS, None);
+        let rows = trie_rows_of(
+            Result::deserialize(skipped.clone(), Some(&cached), &trie_features()).unwrap(),
+        );
+        assert!(rows.metadata_is_cached());
+        let typed: Vec<(i32, i32, &str, i32)> = rows
+            .rows_iter::<(i32, i32, &str, i32)>()
+            .unwrap()
+            .collect::<StdResult<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            typed,
+            vec![(42, 2, "static_val", 200), (42, 1, "static_val", 100)]
+        );
+
+        let without_layout = Arc::new(metadata);
+        let msg = trie_rows_error(Result::deserialize(
+            skipped.clone(),
+            Some(&without_layout),
+            &trie_features(),
+        ));
+        assert!(msg.contains("no TRIE_ROWS layout is cached"), "{msg}");
+        let msg = trie_rows_error(Result::deserialize(skipped, None, &trie_features()));
+        assert!(msg.contains("no metadata is cached"), "{msg}");
+    }
+
+    #[test]
+    fn trie_rows_is_result_kind_0x40_only_with_trie_format() {
+        let frame =
+            static_regular_trie_rows_frame(&pk_ck_s_v_metadata(), false, &PK_CK_S_V_SLOTS, None);
+        let mut v5 = trie_features();
+        v5.trie_format_enabled = false;
+        assert!(matches!(
+            Result::deserialize(frame.clone(), None, &v5),
+            Err(CqlResultParseError::UnknownResultId(0x40))
+        ));
+
+        let mut kind_6 = frame.to_vec();
+        kind_6[..4].copy_from_slice(&6i32.to_be_bytes());
+        assert!(matches!(
+            Result::deserialize(Bytes::from(kind_6), None, &trie_features()),
+            Err(CqlResultParseError::UnknownResultId(6))
+        ));
     }
 
     const TOP_K_DIMS: u16 = 1536;
@@ -2014,25 +1951,16 @@ mod tests {
     }
 
     fn top_k_metadata() -> ResultMetadata<'static> {
-        let ts = TableSpec::owned("ks".to_owned(), "t".to_owned());
-        ResultMetadata::new_for_test(
-            2,
-            vec![
-                ColumnSpec::owned(
-                    "id".to_owned(),
-                    ColumnType::Native(NativeType::Int),
-                    ts.clone(),
-                ),
-                ColumnSpec::owned(
-                    "vec".to_owned(),
-                    ColumnType::Vector {
-                        typ: Box::new(ColumnType::Native(NativeType::Float)),
-                        dimensions: TOP_K_DIMS,
-                    },
-                    ts,
-                ),
-            ],
-        )
+        metadata_of(&[
+            ("id", ColumnType::Native(NativeType::Int)),
+            (
+                "vec",
+                ColumnType::Vector {
+                    typ: Box::new(ColumnType::Native(NativeType::Float)),
+                    dimensions: TOP_K_DIMS,
+                },
+            ),
+        ])
     }
 
     /// `ids` sorted into trie order, which for a multi-partition segment is token order.
@@ -2054,9 +1982,26 @@ mod tests {
         out
     }
 
-    /// RESULT::TRIE_ROWS for `SELECT id, vec FROM ks.t ORDER BY vec ANN OF ... LIMIT K` on
-    /// `(id int PRIMARY KEY, vec vector<float, 1536>)`: one multi-partition segment holding
-    /// `ids`, followed by `row_order` as the bytes after the live trie.
+    /// `top_k_metadata` cached with the layout of `top_k_trie_rows_frame`.
+    fn top_k_cached_metadata() -> Arc<ResultMetadata<'static>> {
+        let slot = |source_kind| ProjectionSlot {
+            source_kind,
+            index: 0,
+            complex_kind: COMPLEX_NONE,
+            cell_path_type: None,
+        };
+        let layout = TrieLayoutDescriptor {
+            partitioner_id: 0,
+            partition_key_types: vec![ColumnType::Native(NativeType::Int)],
+            clustering_components: Vec::new(),
+            projection_slots: vec![slot(SOURCE_PK_COMP), slot(SOURCE_REGULAR_SIMPLE)],
+        };
+        Arc::new(top_k_metadata().with_trie_layout(Some(Arc::new(layout))))
+    }
+
+    /// RESULT::TRIE_ROWS without metadata for `SELECT id, vec FROM ks.t ORDER BY vec ANN OF ...
+    /// LIMIT K` on `(id int PRIMARY KEY, vec vector<float, 1536>)`: one multi-partition segment
+    /// holding `ids`, followed by `row_order` as the bytes after the live trie.
     fn top_k_trie_rows_frame(
         ids: &[i32],
         segment_flags: u8,
@@ -2068,10 +2013,7 @@ mod tests {
             encode_clustering, encode_murmur3_decorated_key, encode_unsigned_varint,
         };
         use crate::frame::trie::on_disk_trie::{TrieWriteEntry, write_deletion_aware_trie};
-        use crate::frame::trie::vint::{
-            write_signed_vint, write_unsigned_vint, write_unsigned_vint_u32,
-        };
-        use crate::frame::trie::{SOURCE_PK_COMP, SOURCE_REGULAR_SIMPLE};
+        use crate::frame::trie::vint::write_unsigned_vint_u32;
 
         let mut entries = Vec::new();
         for &id in ids {
@@ -2093,42 +2035,17 @@ mod tests {
         let trie_bytes = write_deletion_aware_trie(&entries, &[]);
 
         let mut frame = Vec::new();
-        types::write_int(0x0006, &mut frame);
+        types::write_int(0x0040, &mut frame);
         top_k_metadata()
             .serialize(&mut frame, true, false, None)
             .unwrap();
-        frame.push(LAYOUT_VERSION_1);
-        frame.push(0); // Murmur3
-        write_unsigned_vint_u32(1, &mut frame);
-        types::write_short(0x0009, &mut frame); // INT
-        write_unsigned_vint_u32(0, &mut frame);
-        write_unsigned_vint_u32(2, &mut frame);
-        for kind in [SOURCE_PK_COMP, SOURCE_REGULAR_SIMPLE] {
-            frame.push(kind);
-            write_unsigned_vint_u32(0, &mut frame);
-        }
         write_unsigned_vint_u32(segment_count, &mut frame);
         frame.push(segment_flags);
         write_unsigned_vint_u32(segment_row_count, &mut frame);
-        write_signed_vint(EncodingStats::NO_STATS.min_timestamp, &mut frame);
-        write_signed_vint(EncodingStats::NO_STATS.min_local_deletion_time, &mut frame);
-        write_unsigned_vint_u32(0, &mut frame);
-        write_unsigned_vint_u32(0, &mut frame); // static map
-        write_unsigned_vint_u32(1, &mut frame); // regular map: 0 -> 0
-        write_unsigned_vint_u32(0, &mut frame);
-        write_unsigned_vint_u32(0, &mut frame);
-        write_unsigned_vint(trie_bytes.len() as u64, &mut frame);
         write_unsigned_vint_u32(trie_bytes.len() as u32, &mut frame);
         frame.extend_from_slice(&trie_bytes);
         frame.extend_from_slice(row_order);
         Bytes::from(frame)
-    }
-
-    fn trie_features(trie_format_version: u8) -> ProtocolFeatures {
-        let mut features = ProtocolFeatures::default();
-        features.protocol_version = ProtocolVersion::V5;
-        features.trie_format_version = trie_format_version;
-        features
     }
 
     #[test]
@@ -2138,7 +2055,6 @@ mod tests {
 
         let score_order = [4, 1, 5, 3, 2];
         assert_ne!(top_k_trie_order(&score_order), score_order);
-        let metadata = Arc::new(top_k_metadata());
         let frame = top_k_trie_rows_frame(
             &score_order,
             SEGMENT_FLAG_HAS_ROW_ORDER,
@@ -2147,10 +2063,9 @@ mod tests {
             &top_k_row_order(&score_order),
         );
 
-        let res = Result::deserialize(frame, Some(&metadata), &trie_features(2)).unwrap();
-        let Result::Rows((rows, _paging)) = res else {
-            panic!("Expected Result::Rows for TRIE_ROWS");
-        };
+        let metadata = top_k_cached_metadata();
+        let rows =
+            trie_rows_of(Result::deserialize(frame, Some(&metadata), &trie_features()).unwrap());
         assert_eq!(rows.rows_count(), score_order.len());
         let typed: Vec<(i32, Vec<f32>)> = rows
             .rows_iter::<(i32, Vec<f32>)>()
@@ -2185,68 +2100,52 @@ mod tests {
 
         let ids = [4, 1, 5, 3, 2];
         let count = ids.len() as u32;
-        let metadata = Arc::new(top_k_metadata());
+        let metadata = top_k_cached_metadata();
         let valid_order = top_k_row_order(&ids);
         let flag = SEGMENT_FLAG_HAS_ROW_ORDER;
-        let cases: Vec<(&str, u8, Bytes, &str)> = vec![
-            (
-                "TRIE_FORMAT=1",
-                1,
-                top_k_trie_rows_frame(&ids, flag, 1, count, &valid_order),
-                "requires TRIE_FORMAT=2",
-            ),
+        let cases: Vec<(&str, Bytes, &str)> = vec![
             (
                 "two segments",
-                2,
                 top_k_trie_rows_frame(&ids, flag, 2, count, &valid_order),
                 "requires exactly one segment",
             ),
             (
                 "duplicate index",
-                2,
                 top_k_trie_rows_frame(&ids, flag, 1, count, &[0, 1, 2, 1, 4]),
                 "Duplicate TRIE_ROWS row order index 1",
             ),
             (
                 "index out of range",
-                2,
                 top_k_trie_rows_frame(&ids, flag, 1, count, &[0, 1, 2, 3, 5]),
                 "index 5 out of range",
             ),
             (
                 "fewer entries than rows",
-                2,
                 top_k_trie_rows_frame(&ids, flag, 1, count, &[0, 1, 2]),
                 "exceeds remaining frame bytes",
             ),
             (
                 "truncated last entry",
-                2,
                 top_k_trie_rows_frame(&ids, flag, 1, count, &[0, 1, 2, 3, 0x80]),
                 "Truncated unsigned vint",
             ),
             (
                 "row count larger than the frame",
-                2,
                 top_k_trie_rows_frame(&ids, flag, 1, i32::MAX as u32, &valid_order),
                 "exceeds remaining frame bytes",
             ),
             (
-                "unknown flag 0x10",
-                2,
-                top_k_trie_rows_frame(&ids, 0x10, 1, count, &[]),
-                "Unknown TRIE_ROWS segment flags: 0x10",
+                "unknown flag 0x20",
+                top_k_trie_rows_frame(&ids, 0x20, 1, count, &[]),
+                "Unknown TRIE_ROWS segment flags: 0x20",
             ),
         ];
-        for (case, version, frame, expected) in cases {
-            let err = Result::deserialize(frame, Some(&metadata), &trie_features(version))
-                .expect_err(case);
-            let CqlResultParseError::ResultMetadataParseError(
-                ResultMetadataAndRowsCountParseError::TrieRowsParseError(msg),
-            ) = &err
-            else {
-                panic!("{case}: unexpected error {err:?}");
-            };
+        for (case, frame, expected) in cases {
+            let msg = trie_rows_error(Result::deserialize(
+                frame,
+                Some(&metadata),
+                &trie_features(),
+            ));
             assert!(msg.contains(expected), "{case}: {msg}");
         }
     }

@@ -1,49 +1,9 @@
-//! Cassandra-compatible unsigned/signed VInt, reversed VInt, EncodingStats, and Murmur3 hash.
-
-pub const TIMESTAMP_EPOCH: i64 = 1_442_880_000_000_000; // 2015-09-22T00:00:00Z in micros
-pub const DELETION_TIME_EPOCH: i64 = 1_442_880_000; // 2015-09-22T00:00:00Z in seconds
-pub const TTL_EPOCH: i32 = 0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EncodingStats {
-    pub min_timestamp: i64,
-    pub min_local_deletion_time: i64,
-    pub min_ttl: i32,
-}
-
-impl EncodingStats {
-    pub const NO_STATS: Self = Self {
-        min_timestamp: TIMESTAMP_EPOCH,
-        min_local_deletion_time: DELETION_TIME_EPOCH,
-        min_ttl: TTL_EPOCH,
-    };
-}
-
-impl Default for EncodingStats {
-    fn default() -> Self {
-        Self::NO_STATS
-    }
-}
-
-#[inline]
-pub fn encode_zigzag_64(n: i64) -> u64 {
-    ((n << 1) ^ (n >> 63)) as u64
-}
-
-#[inline]
-pub fn decode_zigzag_64(n: u64) -> i64 {
-    ((n >> 1) as i64) ^ -((n & 1) as i64)
-}
+//! Cassandra-compatible unsigned VInt, reversed VInt, and Murmur3 hash.
 
 #[inline]
 pub fn compute_unsigned_vint_size(value: u64) -> usize {
     let magnitude = (value | 1).leading_zeros() as usize;
     (639 - magnitude * 9) >> 6
-}
-
-#[inline]
-pub fn compute_signed_vint_size(value: i64) -> usize {
-    compute_unsigned_vint_size(encode_zigzag_64(value))
 }
 
 pub fn write_unsigned_vint(value: u64, out: &mut Vec<u8>) {
@@ -67,10 +27,6 @@ pub fn write_unsigned_vint(value: u64, out: &mut Vec<u8>) {
 
 pub fn write_unsigned_vint_u32(value: u32, out: &mut Vec<u8>) {
     write_unsigned_vint(u64::from(value), out);
-}
-
-pub fn write_signed_vint(value: i64, out: &mut Vec<u8>) {
-    write_unsigned_vint(encode_zigzag_64(value), out);
 }
 
 pub fn write_reversed_unsigned_vint(value: u64, out: &mut Vec<u8>) {
@@ -123,10 +79,6 @@ pub fn read_unsigned_vint_usize(buf: &mut &[u8]) -> Result<usize, String> {
 pub fn read_unsigned_vint_u32(buf: &mut &[u8]) -> Result<u32, String> {
     let v = read_unsigned_vint(buf)?;
     u32::try_from(v).map_err(|_| format!("Unsigned vint out of u32 range: {v}"))
-}
-
-pub fn read_signed_vint(buf: &mut &[u8]) -> Result<i64, String> {
-    Ok(decode_zigzag_64(read_unsigned_vint(buf)?))
 }
 
 /// Cassandra-exact Murmur3 x64 128-bit hash returning the primary signed 64-bit token.

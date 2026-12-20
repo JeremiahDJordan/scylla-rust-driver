@@ -251,7 +251,8 @@ pub struct SessionConfig {
     /// By default [`ProtocolVersionPolicy::V4`].
     pub protocol_version: ProtocolVersionPolicy,
 
-    /// Whether to opt into Cassandra CEP-57 `TRIE_FORMAT` (`2` or `1`) on protocol v5+ connections.
+    /// Whether to opt into Cassandra CEP-57 `TRIE_FORMAT=1` (`TRIE_ROWS` results) on protocol v5+
+    /// connections.
     ///
     /// Disabled (`false`) by default.
     pub trie_format_enabled: bool,
