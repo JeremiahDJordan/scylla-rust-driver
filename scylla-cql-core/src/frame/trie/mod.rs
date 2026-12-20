@@ -909,7 +909,13 @@ pub fn try_encode_partition_update(
     default_now_in_sec: Option<i64>,
 ) -> Result<Option<EncodedPartitionUpdate>, String> {
     let mut uses_client_ts = default_ts.is_some();
-    let mut ts = default_ts.unwrap_or(TIMESTAMP_EPOCH + 1);
+    let approx_now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let mut ts = default_ts.unwrap_or_else(|| {
+        let now_us = i64::try_from(approx_now.as_micros()).unwrap_or(TIMESTAMP_EPOCH + 1);
+        now_us.max(TIMESTAMP_EPOCH + 1)
+    });
     if tpl.timestamp_bind_index >= 0 {
         match params.get(tpl.timestamp_bind_index as usize) {
             Some(BoundParam::Value(b)) if b.len() == 8 => {
@@ -979,7 +985,6 @@ pub fn try_encode_partition_update(
         None
     };
 
-    let now_base = default_now_in_sec.unwrap_or(DELETION_TIME_EPOCH);
     let mut has_complex_overwrite = false;
     let mut any_deletion = tpl.is_partition_level_delete() || tpl.is_point_row_delete();
     let mut any_expiring =
@@ -1024,6 +1029,16 @@ pub fn try_encode_partition_update(
     if ts == i64::MIN {
         return Ok(None);
     }
+    let max_allowed_ldt = i64::from(i32::MAX) - 1;
+    let now_base = default_now_in_sec.unwrap_or_else(|| {
+        let max_placeholder_base = if any_expiring {
+            max_allowed_ldt - i64::from(ttl)
+        } else {
+            max_allowed_ldt
+        };
+        let now_s = i64::try_from(approx_now.as_secs()).unwrap_or(DELETION_TIME_EPOCH + 1);
+        now_s.min(max_placeholder_base).max(DELETION_TIME_EPOCH + 1)
+    });
     let Some(min_ts) = (if has_complex_overwrite {
         ts.checked_sub(1)
     } else {
@@ -1050,8 +1065,8 @@ pub fn try_encode_partition_update(
     if min_ts < TIMESTAMP_EPOCH
         || (ts - min_ts) < 0
         || min_ldt < DELETION_TIME_EPOCH
-        || min_ldt > i64::from(i32::MAX)
-        || max_ldt > i64::from(i32::MAX)
+        || min_ldt > max_allowed_ldt
+        || max_ldt > max_allowed_ldt
         || (max_ldt - min_ldt) > i64::from(i32::MAX)
     {
         return Ok(None);
@@ -1095,7 +1110,7 @@ pub fn try_encode_partition_update(
             )),
         });
         tombstone_count += 1;
-        data_size += 12;
+        data_size = data_size.saturating_add(12);
         has_content = true;
     } else if tpl.is_point_row_delete() {
         let Some(ck) = ck_oss50 else {
@@ -1117,7 +1132,7 @@ pub fn try_encode_partition_update(
             )),
         });
         tombstone_count += 1;
-        data_size += 12;
+        data_size = data_size.saturating_add(12);
         has_content = true;
     } else {
         let mut wrote_static = false;
@@ -1143,7 +1158,7 @@ pub fn try_encode_partition_update(
             });
             wrote_regular = true;
             has_content = true;
-            data_size += 16;
+            data_size = data_size.saturating_add(if ttl > 0 { 20 } else { 8 });
         }
 
         for (cb_idx, cb) in tpl.column_bindings.iter().enumerate() {
@@ -1200,9 +1215,13 @@ pub fn try_encode_partition_update(
                         descent_payload: Some(encode_tombstone_cell(stats, ts, now_base)),
                         ascent_payload: None,
                     });
+                    tombstone_count += 1;
+                    data_size = data_size.saturating_add(20);
+                    has_content = true;
+                    continue;
                 }
                 tombstone_count += 1;
-                data_size += 12;
+                data_size = data_size.saturating_add(12);
                 has_content = true;
                 continue;
             }
@@ -1245,7 +1264,7 @@ pub fn try_encode_partition_update(
                         false,
                     )),
                 });
-                data_size += 12;
+                data_size = data_size.saturating_add(12);
                 has_content = true;
 
                 if let Some(elems) = decoded_complex[cb_idx].take()
@@ -1284,7 +1303,7 @@ pub fn try_encode_partition_update(
                             },
                             ev,
                         );
-                        data_size = data_size.saturating_add(payload.len() as u32);
+                        data_size = data_size.saturating_add(20u32.saturating_add(ev.len() as u32));
                         live_entries.push(TrieWriteEntry {
                             key: full,
                             descent_payload: Some(payload),
@@ -1308,7 +1327,7 @@ pub fn try_encode_partition_update(
                             ascent_payload: None,
                         });
                         tombstone_count += 1;
-                        data_size += 12;
+                        data_size = data_size.saturating_add(20);
                     }
                     BoundParam::Value(v) => {
                         let payload = encode_live_cell(
@@ -1322,7 +1341,7 @@ pub fn try_encode_partition_update(
                             },
                             v,
                         );
-                        data_size = data_size.saturating_add(payload.len() as u32);
+                        data_size = data_size.saturating_add(20u32.saturating_add(v.len() as u32));
                         live_entries.push(TrieWriteEntry {
                             key: col_path,
                             descent_payload: Some(payload),
@@ -2256,5 +2275,123 @@ mod tests {
             0,
             "USING TTL NULL must disable expiration (min_ttl = 0) on live cell"
         );
+    }
+
+    #[test]
+    fn placeholder_stats_widths_long_ttl_clamp_and_exact_data_size() {
+        fn parse_header_stats(payload: &[u8]) -> (u64, i64, i64, u64) {
+            let mut s = payload;
+            let pk_len = read_unsigned_vint(&mut s).unwrap() as usize;
+            s = &s[pk_len + 1..];
+            let _rows = read_unsigned_vint(&mut s).unwrap();
+            let _tombstones = read_unsigned_vint(&mut s).unwrap();
+            let data_size = read_unsigned_vint(&mut s).unwrap();
+            let min_ts = TIMESTAMP_EPOCH + read_unsigned_vint(&mut s).unwrap() as i64;
+            let min_ldt = DELETION_TIME_EPOCH + read_unsigned_vint(&mut s).unwrap() as i64;
+            let min_ttl = read_unsigned_vint(&mut s).unwrap();
+            (data_size, min_ts, min_ldt, min_ttl)
+        }
+
+        let tpl = TrieWriteTemplate {
+            template_version: TEMPLATE_VERSION_1,
+            table_id: uuid::Uuid::nil(),
+            template_schema_fingerprint: 88,
+            statement_kind: TEMPLATE_KIND_INSERT,
+            default_ttl: 0,
+            partitioner_id: byte_comparable::PARTITIONER_MURMUR3,
+            timestamp_bind_index: -1,
+            ttl_bind_index: 2,
+            pk_types: vec![ColumnType::Native(NativeType::Int)],
+            pk_bind_indexes: vec![0],
+            ck_components: vec![],
+            ck_bind_indexes: vec![],
+            column_bindings: vec![TrieColumnBinding {
+                column_name: "v".to_string(),
+                is_static: false,
+                trie_col_id: 0,
+                bind_index: 1,
+                complex_kind: COMPLEX_NONE,
+                cell_path_type: None,
+                value_type: ColumnType::Native(NativeType::Text),
+                is_deletion: false,
+            }],
+        };
+        let pk_bytes = 1i32.to_be_bytes();
+
+        // No client timestamp or now_in_sec: non-expiring INSERT -> liveness(8) + cell(20 + 5) = 33.
+        let (_, payload, uses_client_ts, _) = try_encode_partition_update(
+            &tpl,
+            &[
+                BoundParam::Value(&pk_bytes),
+                BoundParam::Value(b"hello"),
+                BoundParam::Unset,
+            ],
+            None,
+            None,
+        )
+        .unwrap()
+        .expect("should encode with placeholder timestamp");
+        assert!(!uses_client_ts);
+        let (data_size, min_ts, min_ldt, min_ttl) = parse_header_stats(&payload);
+        assert_eq!(data_size, 33);
+        assert!(min_ts > TIMESTAMP_EPOCH + 1_000_000_000);
+        assert_eq!(min_ldt, DELETION_TIME_EPOCH);
+        assert_eq!(min_ttl, 0);
+
+        // Expiring INSERT with 15-year TTL and no client now_in_sec clamps placeholder now_base
+        // instead of falling back, with data_size = liveness(20) + cell(20 + 5) = 45.
+        let long_ttl = 15 * 365 * 24 * 60 * 60i32;
+        let long_ttl_bytes = long_ttl.to_be_bytes();
+        let (_, ttl_payload, _, _) = try_encode_partition_update(
+            &tpl,
+            &[
+                BoundParam::Value(&pk_bytes),
+                BoundParam::Value(b"hello"),
+                BoundParam::Value(&long_ttl_bytes),
+            ],
+            None,
+            None,
+        )
+        .unwrap()
+        .expect("15-year TTL without client now_in_sec must clamp instead of falling back");
+        let (ttl_data_size, _, ttl_min_ldt, ttl_min_ttl) = parse_header_stats(&ttl_payload);
+        assert_eq!(ttl_data_size, 45);
+        assert!(ttl_min_ldt > DELETION_TIME_EPOCH && ttl_min_ldt <= i64::from(i32::MAX) - 1);
+        assert_eq!(ttl_min_ttl, long_ttl as u64);
+
+        // Explicit now_in_sec + ttl == i32::MAX (legacy MAX_DELETION_TIME + 1) falls back cleanly.
+        let at_limit_now = i64::from(i32::MAX) - 10;
+        let ttl_10 = 10i32.to_be_bytes();
+        assert!(
+            try_encode_partition_update(
+                &tpl,
+                &[
+                    BoundParam::Value(&pk_bytes),
+                    BoundParam::Value(b"hello"),
+                    BoundParam::Value(&ttl_10),
+                ],
+                Some(TIMESTAMP_EPOCH + 1000),
+                Some(at_limit_now),
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Tombstone cell on INSERT: liveness(8) + tombstone_cell(20) = 28, placeholder min_ldt > epoch.
+        let (_, null_payload, _, _) = try_encode_partition_update(
+            &tpl,
+            &[
+                BoundParam::Value(&pk_bytes),
+                BoundParam::Null,
+                BoundParam::Unset,
+            ],
+            None,
+            None,
+        )
+        .unwrap()
+        .expect("should encode null cell tombstone");
+        let (null_data_size, _, null_min_ldt, _) = parse_header_stats(&null_payload);
+        assert_eq!(null_data_size, 28);
+        assert!(null_min_ldt > DELETION_TIME_EPOCH + 1000);
     }
 }

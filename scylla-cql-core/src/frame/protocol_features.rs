@@ -131,12 +131,12 @@ impl ProtocolFeatures {
 
     /// Whether `TRIE_FORMAT` (any version) was negotiated.
     pub fn is_trie_format_enabled(&self) -> bool {
-        self.trie_format_version >= 1
+        self.protocol_version >= ProtocolVersion::V5 && self.trie_format_version >= 1
     }
 
     /// Whether `TRIE_ROWS` segments may carry a row order (`TRIE_FORMAT=2`).
     pub fn supports_ordered_trie_rows(&self) -> bool {
-        self.trie_format_version >= 2
+        self.protocol_version >= ProtocolVersion::V5 && self.trie_format_version >= 2
     }
 
     // Looks up a field which starts with `key=` and returns the rest
@@ -303,5 +303,7 @@ mod tests {
         let mut features = ProtocolFeatures::parse_from_supported(&map);
         features.protocol_version = ProtocolVersion::V4;
         assert!(startup_keys(&features).is_empty());
+        assert!(!features.is_trie_format_enabled());
+        assert!(!features.supports_ordered_trie_rows());
     }
 }

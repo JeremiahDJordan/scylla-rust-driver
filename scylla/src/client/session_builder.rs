@@ -571,7 +571,7 @@ impl<K: SessionBuilderKind> GenericSessionBuilder<K> {
         self
     }
 
-    /// Enables or disables Cassandra CEP-57 `TRIE_FORMAT=1` negotiation on protocol v5+ connections.
+    /// Enables or disables Cassandra CEP-57 `TRIE_FORMAT` (`2` or `1`) negotiation on protocol v5+ connections.
     ///
     /// Disabled (`false`) by default.
     pub fn trie_format_enabled(mut self, enabled: bool) -> Self {
