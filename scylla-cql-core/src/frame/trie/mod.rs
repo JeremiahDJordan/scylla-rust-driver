@@ -388,7 +388,9 @@ impl<'l> SegmentColumns<'l> {
                             slot.source_kind
                         ));
                     }
-                    slot_trie_col[slot_idx] = Some(trie_col);
+                    if slot_trie_col[slot_idx].replace(trie_col).is_some() {
+                        return Err(format!("TRIE_ROWS column remap maps slot {slot_idx} twice"));
+                    }
                 }
             }
         } else {
@@ -672,7 +674,8 @@ fn record_cell(
     complex_map: &mut ComplexCellsMap,
 ) -> Result<(), String> {
     let mut peek = Peekable::new(&path[col_path_start..]);
-    let trie_col_id = decode_unsigned_varint(&mut peek)? as usize;
+    let trie_col_id = usize::try_from(decode_unsigned_varint(&mut peek)?)
+        .map_err(|_| "TRIE_ROWS trie column id out of range".to_string())?;
     let mapped = if is_static {
         &columns.static_cols
     } else {

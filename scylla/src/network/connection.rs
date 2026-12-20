@@ -1069,9 +1069,10 @@ impl Connection {
     fn handle_result_metadata_new_id(
         prepared_statement: &PreparedStatement,
         query_response: &QueryResponse,
+        sent_with: &Arc<ResultMetadata<'static>>,
     ) {
         if let Response::Result(result::Result::Rows(rows_result)) = &query_response.response {
-            prepared_statement.update_result_metadata_from_rows(&rows_result.0);
+            prepared_statement.update_result_metadata_from_rows(&rows_result.0, sent_with);
         }
     }
 
@@ -1247,7 +1248,11 @@ impl Connection {
                         Box::pin(self.update_tablets_from_response(spec, query_response)).await;
                 }
 
-                Self::handle_result_metadata_new_id(prepared_statement, &query_response);
+                Self::handle_result_metadata_new_id(
+                    prepared_statement,
+                    &query_response,
+                    &current_result_metadata,
+                );
 
                 // Any response other than `Unprepared` is the result.
                 let Response::Error(frame::response::Error {
@@ -4810,5 +4815,87 @@ mod tests {
             assert_eq!(&int_rows(response), expected, "EXECUTE {step}");
         }
         server.abort();
+    }
+
+    /// A response to an execution sent before the result metadata was replaced, as by a
+    /// reprepare dropping the TRIE_ROWS layout, doesn't restore the layout it carries.
+    #[test]
+    fn trie_rows_layout_from_replaced_metadata_is_not_cached() {
+        use crate::statement::prepared::RawPreparedStatement;
+        use scylla_cql::frame::protocol_features::ProtocolFeatures;
+        use scylla_cql::frame::response::result::{self, PreparedMetadata, ResultMetadata};
+
+        let mut features = ProtocolFeatures::default();
+        features.protocol_version = scylla_cql::frame::ProtocolVersion::V5;
+        features.trie_format_enabled = true;
+        let rows = |body: Vec<u8>| {
+            let Ok(result::Result::Rows((rows, _))) =
+                result::Result::deserialize(Bytes::from(body), None, &features)
+            else {
+                panic!("expected TRIE_ROWS");
+            };
+            rows
+        };
+        let col = |name: &str| {
+            ColumnSpec::owned(
+                name.to_owned(),
+                ColumnType::Native(NativeType::Int),
+                TableSpec::owned("ks".to_owned(), "t".to_owned()),
+            )
+        };
+        let statement = Statement::new("SELECT pk, v FROM ks.t");
+        let prepared = RawPreparedStatement::new(
+            &statement,
+            result::Prepared {
+                id: Bytes::from_static(b"stmt"),
+                prepared_metadata: PreparedMetadata {
+                    flags: 0,
+                    col_count: 0,
+                    pk_indexes: Vec::new(),
+                    col_specs: Vec::new(),
+                },
+                result_metadata: ResultMetadata::new_for_test(2, vec![col("pk"), col("v")])
+                    .with_id_for_test(b"A"),
+            },
+            false,
+            None,
+        )
+        .into_prepared_statement();
+        let sent_with = prepared.get_current_result_metadata();
+        let response = rows(trie_rows_result(&["pk", "v"], 0x0008, Some(b"A"), &[1], false).0);
+
+        // Another execution caches the layout, then a reprepare drops it.
+        prepared.update_result_metadata_from_rows(&response, &sent_with);
+        assert!(
+            prepared
+                .get_current_result_metadata()
+                .trie_layout()
+                .is_some()
+        );
+        let current = prepared.get_current_result_metadata();
+        prepared.update_current_result_metadata(Arc::new(
+            current.as_ref().clone().with_trie_layout(None),
+        ));
+
+        prepared.update_result_metadata_from_rows(&response, &sent_with);
+        assert!(
+            prepared
+                .get_current_result_metadata()
+                .trie_layout()
+                .is_none()
+        );
+
+        let changed = rows(trie_rows_result(&["pk", "v", "w"], 0x0008, Some(b"B"), &[1], false).0);
+        prepared.update_result_metadata_from_rows(&changed, &sent_with);
+        assert_eq!(prepared.get_current_result_metadata().id(), Some(&b"A"[..]));
+
+        prepared
+            .update_result_metadata_from_rows(&response, &prepared.get_current_result_metadata());
+        assert!(
+            prepared
+                .get_current_result_metadata()
+                .trie_layout()
+                .is_some()
+        );
     }
 }

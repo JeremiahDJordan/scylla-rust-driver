@@ -598,7 +598,15 @@ impl PreparedStatement {
     /// Updates the current result metadata from a ROWS response to an EXECUTE
     /// of this statement, when the server reported new metadata, or sent the
     /// TRIE_ROWS layout the current metadata lacks.
-    pub(crate) fn update_result_metadata_from_rows(&self, rows: &DeserializedMetadataAndRawRows) {
+    ///
+    /// `sent_with` is the current result metadata the request was sent with. The
+    /// update is dropped if the current metadata was replaced since, by a reprepare
+    /// or another execution, as the response may describe an older table.
+    pub(crate) fn update_result_metadata_from_rows(
+        &self,
+        rows: &DeserializedMetadataAndRawRows,
+        sent_with: &Arc<ResultMetadata<'static>>,
+    ) {
         // Metadata the request was sent with is no news, and may be older than the
         // current metadata if another execution updated it meanwhile.
         if rows.metadata_is_cached() {
@@ -610,7 +618,7 @@ impl PreparedStatement {
             return;
         }
 
-        let current_metadata = self.get_current_result_metadata();
+        let current_metadata = sent_with;
         let updated_id = new_metadata.id() != current_metadata.id();
         // If server sent us real ID in PREPARED, but sent us no metadata,
         // we will send empty id in EXECUTE. This forces server to resend id, and metadata.
@@ -623,12 +631,15 @@ impl PreparedStatement {
         let new_trie_layout = trie_layout.is_some() && current_metadata.trie_layout().is_none();
 
         if updated_id || same_id_but_non_empty || new_trie_layout {
-            self.update_current_result_metadata(Arc::new(
+            let new_metadata = Arc::new(
                 new_metadata
                     .clone()
                     .into_owned()
                     .with_trie_layout(trie_layout),
-            ));
+            );
+            self.shared
+                .current_result_metadata
+                .compare_and_swap(sent_with, new_metadata);
         }
     }
 
@@ -1068,7 +1079,7 @@ mod tests {
             StatementConfig::default(),
         );
         let rows = DeserializedMetadataAndRawRows::new_for_test(old, 0, Bytes::new());
-        prepared.update_result_metadata_from_rows(&rows);
+        prepared.update_result_metadata_from_rows(&rows, &prepared.get_current_result_metadata());
         assert_eq!(
             prepared.get_current_result_metadata().id(),
             Some(&b"new"[..])

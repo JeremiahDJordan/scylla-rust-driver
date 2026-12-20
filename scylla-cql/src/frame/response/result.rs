@@ -16,10 +16,11 @@ use crate::frame::response::event::SchemaChangeEvent;
 use crate::frame::trie::byte_comparable::ClusteringComponent;
 use crate::frame::trie::vint::read_unsigned_vint_u32;
 use crate::frame::trie::{
-    COMPLEX_NONE, ProjectionSlot, SEGMENT_FLAG_HAS_COLUMN_REMAP, SEGMENT_FLAG_HAS_ROW_ORDER,
-    SEGMENT_FLAG_SINGLE_PARTITION, SEGMENT_FLAGS_KNOWN, SOURCE_CK_COMP, SOURCE_PK_COMP,
-    SOURCE_REGULAR_COMPLEX, SOURCE_REGULAR_SIMPLE, SOURCE_STATIC_COMPLEX, TrieLayoutDescriptor,
-    TrieRowsStorage, TrieSegment,
+    COMPLEX_LIST, COMPLEX_MAP, COMPLEX_NONE, COMPLEX_SET, COMPLEX_UDT, ProjectionSlot,
+    SEGMENT_FLAG_HAS_COLUMN_REMAP, SEGMENT_FLAG_HAS_ROW_ORDER, SEGMENT_FLAG_SINGLE_PARTITION,
+    SEGMENT_FLAGS_KNOWN, SOURCE_CK_COMP, SOURCE_PK_COMP, SOURCE_REGULAR_COMPLEX,
+    SOURCE_REGULAR_SIMPLE, SOURCE_STATIC_COMPLEX, TrieLayoutDescriptor, TrieRowsStorage,
+    TrieSegment,
 };
 use crate::frame::types;
 use bytes::Bytes;
@@ -1115,13 +1116,25 @@ fn deser_trie_layout(buf: &mut &[u8]) -> StdResult<TrieLayoutDescriptor, String>
     for _ in 0..slot_count {
         let source_kind = read_u8_trie(buf)?;
         let (index, complex_kind, cell_path_type) = match source_kind {
-            SOURCE_PK_COMP | SOURCE_CK_COMP => (
-                read_nonneg_i32_vint_trie(buf, "projectionSlot.index")?,
-                COMPLEX_NONE,
-                None,
-            ),
+            SOURCE_PK_COMP | SOURCE_CK_COMP => {
+                let index = read_nonneg_i32_vint_trie(buf, "projectionSlot.index")?;
+                let (key, component_count) = if source_kind == SOURCE_PK_COMP {
+                    ("partition", partition_key_types.len())
+                } else {
+                    ("clustering", clustering_components.len())
+                };
+                if index >= component_count {
+                    return Err(format!(
+                        "Projection slot {key} key component {index} out of range for {component_count} components"
+                    ));
+                }
+                (index, COMPLEX_NONE, None)
+            }
             SOURCE_STATIC_COMPLEX | SOURCE_REGULAR_COMPLEX => {
                 let ck = read_u8_trie(buf)?;
+                if !matches!(ck, COMPLEX_MAP | COMPLEX_SET | COMPLEX_LIST | COMPLEX_UDT) {
+                    return Err(format!("Invalid projection slot complex kind: {ck}"));
+                }
                 let pt = deser_type_owned(buf).map_err(|e| e.to_string())?;
                 (0, ck, Some(pt))
             }
@@ -1144,22 +1157,33 @@ fn deser_trie_layout(buf: &mut &[u8]) -> StdResult<TrieLayoutDescriptor, String>
     })
 }
 
-/// Reads `count` `(trieColId, resultSlot)` pairs of a segment column remap.
+/// Reads `count` `(trieColId, resultSlot)` pairs of a segment column remap. `mapped_slots`
+/// marks the result slots already mapped in this segment, as each slot has one source.
 fn deser_trie_column_map(
     buf: &mut &[u8],
-    slot_count: usize,
+    mapped_slots: &mut [bool],
     label: &str,
 ) -> StdResult<Vec<(usize, usize)>, String> {
+    let slot_count = mapped_slots.len();
     let count = read_bounded_count_trie(buf, 2, label)?;
+    if count > slot_count {
+        return Err(format!(
+            "{label} count {count} exceeds {slot_count} projection slots"
+        ));
+    }
     let mut map = Vec::with_capacity(count);
     for _ in 0..count {
         let trie_col_id = read_nonneg_i32_vint_trie(buf, "trieColId")?;
         let result_slot = read_nonneg_i32_vint_trie(buf, "resultSlot")?;
-        if result_slot >= slot_count {
+        let Some(mapped) = mapped_slots.get_mut(result_slot) else {
             return Err(format!(
                 "{label} result slot {result_slot} out of range for {slot_count} projection slots"
             ));
+        };
+        if *mapped {
+            return Err(format!("{label} maps result slot {result_slot} twice"));
         }
+        *mapped = true;
         map.push((trie_col_id, result_slot));
     }
     Ok(map)
@@ -1208,9 +1232,10 @@ fn deser_trie_rows_body(
 
         let (static_column_map, regular_column_map) =
             if (segment_flags & SEGMENT_FLAG_HAS_COLUMN_REMAP) != 0 {
+                let mut mapped_slots = vec![false; slot_count];
                 (
-                    deser_trie_column_map(&mut buf, slot_count, "staticColumnMap")?,
-                    deser_trie_column_map(&mut buf, slot_count, "regularColumnMap")?,
+                    deser_trie_column_map(&mut buf, &mut mapped_slots, "staticColumnMap")?,
+                    deser_trie_column_map(&mut buf, &mut mapped_slots, "regularColumnMap")?,
                 )
             } else {
                 (Vec::new(), Vec::new())
@@ -1661,7 +1686,8 @@ mod tests {
 
     /// Writes the `TrieLayoutDescriptor` of a Murmur3 table with an `int` partition key and, if
     /// `with_ck`, an ascending `int` clustering key. `slots` are `(sourceKind, keyIndex)` pairs;
-    /// only key slots write their index.
+    /// only key slots write their index. Complex slots write it as their complex kind, with an
+    /// `int` cell path type.
     fn write_int_table_layout(with_ck: bool, slots: &[(u8, u32)], frame: &mut Vec<u8>) {
         use crate::frame::trie::vint::write_unsigned_vint_u32;
 
@@ -1680,6 +1706,9 @@ mod tests {
             frame.push(kind);
             if kind == SOURCE_PK_COMP || kind == SOURCE_CK_COMP {
                 write_unsigned_vint_u32(idx, frame);
+            } else if kind == SOURCE_STATIC_COMPLEX || kind == SOURCE_REGULAR_COMPLEX {
+                frame.push(idx as u8);
+                types::write_short(0x0009, frame); // INT
             }
         }
     }
@@ -1887,6 +1916,70 @@ mod tests {
             msg.contains("regularColumnMap result slot 4 out of range for 4 projection slots"),
             "{msg}"
         );
+    }
+
+    #[test]
+    fn trie_rows_rejects_conflicting_or_excess_column_remap() {
+        for (remap, expected) in [
+            (
+                (&[(0, 2)][..], &[(0, 3), (1, 3)][..]),
+                "regularColumnMap maps result slot 3 twice",
+            ),
+            (
+                (&[(0, 2)][..], &[(0, 2)][..]),
+                "regularColumnMap maps result slot 2 twice",
+            ),
+            (
+                (&[][..], &[(0, 3); 5][..]),
+                "regularColumnMap count 5 exceeds 4 projection slots",
+            ),
+        ] {
+            let frame = static_regular_trie_rows_frame(
+                &pk_ck_s_v_metadata(),
+                false,
+                &PK_CK_S_V_SLOTS,
+                Some(remap),
+            );
+            let msg = trie_rows_error(Result::deserialize(frame, None, &trie_features()));
+            assert!(msg.contains(expected), "{msg}");
+        }
+    }
+
+    #[test]
+    fn trie_rows_rejects_invalid_projection_slots() {
+        for (slots, expected) in [
+            (
+                [
+                    (SOURCE_PK_COMP, 1),
+                    (SOURCE_CK_COMP, 0),
+                    (SOURCE_STATIC_SIMPLE, 0),
+                    (SOURCE_REGULAR_SIMPLE, 0),
+                ],
+                "partition key component 1 out of range for 1 components",
+            ),
+            (
+                [
+                    (SOURCE_PK_COMP, 0),
+                    (SOURCE_CK_COMP, 1),
+                    (SOURCE_STATIC_SIMPLE, 0),
+                    (SOURCE_REGULAR_SIMPLE, 0),
+                ],
+                "clustering key component 1 out of range for 1 components",
+            ),
+            (
+                [
+                    (SOURCE_PK_COMP, 0),
+                    (SOURCE_CK_COMP, 0),
+                    (SOURCE_STATIC_SIMPLE, 0),
+                    (SOURCE_REGULAR_COMPLEX, 4),
+                ],
+                "Invalid projection slot complex kind: 4",
+            ),
+        ] {
+            let frame = static_regular_trie_rows_frame(&pk_ck_s_v_metadata(), false, &slots, None);
+            let msg = trie_rows_error(Result::deserialize(frame, None, &trie_features()));
+            assert!(msg.contains(expected), "{msg}");
+        }
     }
 
     #[test]
