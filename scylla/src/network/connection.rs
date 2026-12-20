@@ -855,19 +855,16 @@ impl Connection {
         let response = raw_prepared.into_response();
 
         // A recreated table may keep the result metadata id but change the key columns the
-        // TRIE_ROWS layout describes, so the layout is fetched again with metadata.
+        // TRIE_ROWS layout describes, so rotate the metadata snapshot with no cached layout;
+        // even when no layout was cached yet, replacing the Arc invalidates in-flight pre-reprepare
+        // responses' CAS updates.
         let current_metadata = previous_prepared.get_current_result_metadata();
-        if current_metadata.trie_layout().is_some() {
-            previous_prepared.update_current_result_metadata(Arc::new(
-                current_metadata.as_ref().clone().with_trie_layout(None),
-            ));
-        }
+        let current_metadata = Arc::new(current_metadata.as_ref().clone().with_trie_layout(None));
+        previous_prepared.update_current_result_metadata(Arc::clone(&current_metadata));
 
         if response.result_metadata.id().is_none() {
             return Ok(());
         }
-
-        let current_metadata = previous_prepared.get_current_result_metadata();
 
         let non_destructive_update =
             current_metadata.col_count() == 0 || response.result_metadata.col_count() != 0;
@@ -4864,8 +4861,21 @@ mod tests {
         let sent_with = prepared.get_current_result_metadata();
         let response = rows(trie_rows_result(&["pk", "v"], 0x0008, Some(b"A"), &[1], false).0);
 
-        // Another execution caches the layout, then a reprepare drops it.
+        // A same-ID reprepare rotates the snapshot even when no layout was cached yet,
+        // preventing a delayed pre-reprepare response from installing a stale layout.
+        let rotated = Arc::new(sent_with.as_ref().clone().with_trie_layout(None));
+        assert!(!Arc::ptr_eq(&sent_with, &rotated));
+        prepared.update_current_result_metadata(Arc::clone(&rotated));
         prepared.update_result_metadata_from_rows(&response, &sent_with);
+        assert!(
+            prepared
+                .get_current_result_metadata()
+                .trie_layout()
+                .is_none()
+        );
+
+        // Another execution caches the layout, then a reprepare drops it.
+        prepared.update_result_metadata_from_rows(&response, &rotated);
         assert!(
             prepared
                 .get_current_result_metadata()
@@ -4877,7 +4887,7 @@ mod tests {
             current.as_ref().clone().with_trie_layout(None),
         ));
 
-        prepared.update_result_metadata_from_rows(&response, &sent_with);
+        prepared.update_result_metadata_from_rows(&response, &rotated);
         assert!(
             prepared
                 .get_current_result_metadata()
@@ -4886,7 +4896,7 @@ mod tests {
         );
 
         let changed = rows(trie_rows_result(&["pk", "v", "w"], 0x0008, Some(b"B"), &[1], false).0);
-        prepared.update_result_metadata_from_rows(&changed, &sent_with);
+        prepared.update_result_metadata_from_rows(&changed, &rotated);
         assert_eq!(prepared.get_current_result_metadata().id(), Some(&b"A"[..]));
 
         prepared
