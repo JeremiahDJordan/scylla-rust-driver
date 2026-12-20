@@ -571,6 +571,14 @@ impl<K: SessionBuilderKind> GenericSessionBuilder<K> {
         self
     }
 
+    /// Enables or disables Cassandra CEP-57 `TRIE_FORMAT=1` negotiation on protocol v5+ connections.
+    ///
+    /// Disabled (`false`) by default.
+    pub fn trie_format_enabled(mut self, enabled: bool) -> Self {
+        self.config.trie_format_enabled = enabled;
+        self
+    }
+
     /// Sets the preferred datacenter for this session.
     ///
     /// Nodes in the given datacenter will be treated as "local" and preferred
