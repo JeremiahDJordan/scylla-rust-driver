@@ -3,11 +3,14 @@
 //! Those yield raw rows, whose deserialization is handled by
 //! the `row` module.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 
 use crate::frame::response::result::{
     DeserializedMetadataAndRawRows, ResultMetadata, ResultMetadataHolder,
 };
+use crate::frame::trie::TrieRowsStorage;
 
 use super::row::{BuiltinDeserializationErrorKind, ColumnIterator, mk_deser_err};
 use super::{DeserializationError, FrameSlice};
@@ -28,18 +31,22 @@ pub struct RawRowLendingIterator {
     remaining: usize,
     at: usize,
     raw_rows: Bytes,
+    trie_rows: Option<Arc<TrieRowsStorage>>,
+    trie_row_idx: usize,
 }
 
 impl RawRowLendingIterator {
     /// Creates a new `RawRowLendingIterator`, consuming given `RawRows`.
     #[inline]
     pub fn new(raw_rows: DeserializedMetadataAndRawRows) -> Self {
-        let (metadata, rows_count, raw_rows) = raw_rows.into_inner();
+        let (metadata, rows_count, raw_rows, trie_rows) = raw_rows.into_inner();
         Self {
             metadata,
             remaining: rows_count,
             at: 0,
             raw_rows,
+            trie_rows,
+            trie_row_idx: 0,
         }
     }
 
@@ -52,6 +59,46 @@ impl RawRowLendingIterator {
     #[expect(clippy::should_implement_trait)] // https://github.com/rust-lang/rust-clippy/issues/5004
     pub fn next(&mut self) -> Option<Result<ColumnIterator<'_, '_>, DeserializationError>> {
         self.remaining = self.remaining.checked_sub(1)?;
+
+        if let Some(ref storage) = self.trie_rows {
+            let specs = self.metadata.inner().col_specs();
+            let idx = match storage.ensure_decoded(specs) {
+                Ok(idx) => idx,
+                Err(msg) => {
+                    return Some(Err(mk_deser_err::<Self>(
+                        BuiltinDeserializationErrorKind::RawColumnDeserializationFailed {
+                            column_index: 0,
+                            column_name: specs
+                                .first()
+                                .map(|s| s.name().to_owned())
+                                .unwrap_or_default(),
+                            err: DeserializationError::new(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                msg,
+                            )),
+                        },
+                    )));
+                }
+            };
+            if self.trie_row_idx >= idx.row_count {
+                return Some(Err(mk_deser_err::<Self>(
+                    BuiltinDeserializationErrorKind::RawColumnDeserializationFailed {
+                        column_index: 0,
+                        column_name: specs
+                            .first()
+                            .map(|s| s.name().to_owned())
+                            .unwrap_or_default(),
+                        err: DeserializationError::new(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            format!("TRIE_ROWS decoded {} rows, expected more", idx.row_count),
+                        )),
+                    },
+                )));
+            }
+            let offset = self.trie_row_idx * idx.cols_per_row;
+            self.trie_row_idx += 1;
+            return Some(Ok(ColumnIterator::new_trie(specs, storage, idx, offset)));
+        }
 
         // First create the slice encompassing the whole frame.
         let mut remaining_frame = FrameSlice::new(&self.raw_rows);

@@ -283,6 +283,7 @@ impl ResponseFrame {
                 result_col_specs.len(),
                 into_owned(result_col_specs),
             ),
+            trie_write_template: None,
         };
 
         Self::forged_result(request_params, ResultKind::Prepared, |buf| {
