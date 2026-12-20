@@ -20,9 +20,9 @@ use crate::frame::trie::vint::{
 };
 use crate::frame::trie::{
     COMPLEX_NONE, LAYOUT_VERSION_1, PREPARED_FLAG_HAS_TRIE_WRITE_TEMPLATE, ProjectionSlot,
-    SEGMENT_FLAG_SINGLE_PARTITION, SOURCE_REGULAR_COMPLEX, SOURCE_REGULAR_SIMPLE,
-    SOURCE_STATIC_COMPLEX, TEMPLATE_VERSION_1, TrieColumnBinding, TrieLayoutDescriptor,
-    TrieRowsStorage, TrieSegment, TrieWriteTemplate,
+    SEGMENT_FLAG_HAS_ROW_ORDER, SEGMENT_FLAG_SINGLE_PARTITION, SEGMENT_FLAGS_KNOWN,
+    SOURCE_REGULAR_COMPLEX, SOURCE_REGULAR_SIMPLE, SOURCE_STATIC_COMPLEX, TEMPLATE_VERSION_1,
+    TrieColumnBinding, TrieLayoutDescriptor, TrieRowsStorage, TrieSegment, TrieWriteTemplate,
 };
 use crate::frame::types;
 use bytes::Bytes;
@@ -855,7 +855,7 @@ impl DeserializedMetadataAndRawRows {
             }
         };
 
-        let storage = deser_trie_rows_body(&trie_payload_bytes)
+        let storage = deser_trie_rows_body(&trie_payload_bytes, features)
             .map_err(ResultMetadataAndRowsCountParseError::TrieRowsParseError)?;
         let rows_count = storage.total_row_count;
         let rows = Self {
@@ -1002,7 +1002,7 @@ fn deser_prepared(
 
     let prepared_metadata =
         deser_prepared_metadata(buf).map_err(PreparedParseError::PreparedMetadataParseError)?;
-    let trie_write_template = if features.trie_format_supported
+    let trie_write_template = if features.is_trie_format_enabled()
         && features.protocol_version >= ProtocolVersion::V5
         && (prepared_metadata.flags & PREPARED_FLAG_HAS_TRIE_WRITE_TEMPLATE) != 0
     {
@@ -1140,7 +1140,10 @@ fn deser_trie_layout(buf: &mut &[u8]) -> StdResult<TrieLayoutDescriptor, String>
     })
 }
 
-fn deser_trie_rows_body(payload: &Bytes) -> StdResult<TrieRowsStorage, String> {
+fn deser_trie_rows_body(
+    payload: &Bytes,
+    features: &ProtocolFeatures,
+) -> StdResult<TrieRowsStorage, String> {
     let mut buf: &[u8] = payload.as_ref();
     let layout = deser_trie_layout(&mut buf)?;
     let segment_count = read_bounded_count_trie(&mut buf, 9, "segments")?;
@@ -1148,6 +1151,23 @@ fn deser_trie_rows_body(payload: &Bytes) -> StdResult<TrieRowsStorage, String> {
 
     for _ in 0..segment_count {
         let segment_flags = read_u8_trie(&mut buf)?;
+        if (segment_flags & !SEGMENT_FLAGS_KNOWN) != 0 {
+            return Err(format!(
+                "Unknown TRIE_ROWS segment flags: 0x{segment_flags:02x}"
+            ));
+        }
+        let has_row_order = (segment_flags & SEGMENT_FLAG_HAS_ROW_ORDER) != 0;
+        if has_row_order && !features.supports_ordered_trie_rows() {
+            return Err(format!(
+                "TRIE_ROWS row order requires TRIE_FORMAT=2, negotiated TRIE_FORMAT={}",
+                features.trie_format_version
+            ));
+        }
+        if has_row_order && segment_count != 1 {
+            return Err(format!(
+                "TRIE_ROWS row order requires exactly one segment, got {segment_count}"
+            ));
+        }
         let segment_row_count = read_nonneg_i32_vint_trie(&mut buf, "segmentRowCount")?;
         if segment_row_count == 0 {
             return Err("TrieRows segment must contain at least one row".to_string());
@@ -1196,6 +1216,11 @@ fn deser_trie_rows_body(payload: &Bytes) -> StdResult<TrieRowsStorage, String> {
         let trie_slice = &buf[..trie_len];
         buf = &buf[trie_len..];
         let live_trie_bytes = payload.slice_ref(trie_slice);
+        let row_order = if has_row_order {
+            Some(deser_trie_row_order(&mut buf, segment_row_count)?)
+        } else {
+            None
+        };
 
         segments.push(TrieSegment {
             segment_flags,
@@ -1206,10 +1231,35 @@ fn deser_trie_rows_body(payload: &Bytes) -> StdResult<TrieRowsStorage, String> {
             regular_trie_to_layout,
             live_trie_root_pos,
             live_trie_bytes,
+            row_order,
         });
     }
 
     TrieRowsStorage::try_new(layout, segments)
+}
+
+/// Reads `row_count` row indexes that must form a permutation of `0..row_count`.
+fn deser_trie_row_order(buf: &mut &[u8], row_count: usize) -> StdResult<Vec<u32>, String> {
+    if buf.len() < row_count {
+        return Err(format!(
+            "TRIE_ROWS row order of {row_count} entries exceeds remaining frame bytes {}",
+            buf.len()
+        ));
+    }
+    let mut order = Vec::with_capacity(row_count);
+    let mut seen = vec![false; row_count];
+    for _ in 0..row_count {
+        let idx = read_unsigned_vint_u32(buf)?;
+        let slot = seen.get_mut(idx as usize).ok_or_else(|| {
+            format!("TRIE_ROWS row order index {idx} out of range 0..{row_count}")
+        })?;
+        if *slot {
+            return Err(format!("Duplicate TRIE_ROWS row order index {idx}"));
+        }
+        *slot = true;
+        order.push(idx);
+    }
+    Ok(order)
 }
 
 fn deser_trie_write_template(buf: &mut &[u8]) -> StdResult<TrieWriteTemplate, String> {
@@ -1346,7 +1396,7 @@ impl Result {
                 0x0003 => SetKeyspace(deser_set_keyspace(&mut &*buf_bytes)?),
                 0x0004 => Prepared(deser_prepared(&mut &*buf_bytes, features)?),
                 0x0005 => SchemaChange(deser_schema_change(&mut &*buf_bytes)?),
-                0x0006 if features.trie_format_supported => {
+                0x0006 if features.is_trie_format_enabled() => {
                     Rows(DeserializedMetadataAndRawRows::deserialize_trie_rows(
                         buf_bytes,
                         cached_metadata,
@@ -1812,7 +1862,7 @@ mod tests {
 
         let mut features = ProtocolFeatures::default();
         features.protocol_version = ProtocolVersion::V5;
-        features.trie_format_supported = true;
+        features.trie_format_version = 1;
 
         let res = Result::deserialize(Bytes::from(frame), None, &features).unwrap();
         let Result::Rows((rows, _paging)) = res else {
@@ -1916,7 +1966,7 @@ mod tests {
 
         let mut features = ProtocolFeatures::default();
         features.protocol_version = ProtocolVersion::V5;
-        features.trie_format_supported = true;
+        features.trie_format_version = 1;
         let prep = deser_prepared(&mut buf.as_slice(), &features).unwrap();
         let tpl = prep
             .trie_write_template
@@ -1953,5 +2003,251 @@ mod tests {
             req.serialize_for_version(ProtocolVersion::V4, &mut v4_out)
                 .is_err()
         );
+    }
+
+    const TOP_K_DIMS: u16 = 1536;
+
+    fn top_k_vector(id: i32) -> Vec<f32> {
+        (0..TOP_K_DIMS)
+            .map(|i| id as f32 + f32::from(i) / 2048.0)
+            .collect()
+    }
+
+    fn top_k_metadata() -> ResultMetadata<'static> {
+        let ts = TableSpec::owned("ks".to_owned(), "t".to_owned());
+        ResultMetadata::new_for_test(
+            2,
+            vec![
+                ColumnSpec::owned(
+                    "id".to_owned(),
+                    ColumnType::Native(NativeType::Int),
+                    ts.clone(),
+                ),
+                ColumnSpec::owned(
+                    "vec".to_owned(),
+                    ColumnType::Vector {
+                        typ: Box::new(ColumnType::Native(NativeType::Float)),
+                        dimensions: TOP_K_DIMS,
+                    },
+                    ts,
+                ),
+            ],
+        )
+    }
+
+    /// `ids` sorted into trie order, which for a multi-partition segment is token order.
+    fn top_k_trie_order(ids: &[i32]) -> Vec<i32> {
+        use crate::frame::trie::byte_comparable::encode_murmur3_decorated_key;
+        let mut sorted = ids.to_vec();
+        sorted.sort_by_key(|id| encode_murmur3_decorated_key(&id.to_be_bytes()));
+        sorted
+    }
+
+    fn top_k_row_order(ids_in_score_order: &[i32]) -> Vec<u8> {
+        use crate::frame::trie::vint::write_unsigned_vint_u32;
+        let trie_order = top_k_trie_order(ids_in_score_order);
+        let mut out = Vec::new();
+        for id in ids_in_score_order {
+            let idx = trie_order.iter().position(|x| x == id).unwrap();
+            write_unsigned_vint_u32(idx as u32, &mut out);
+        }
+        out
+    }
+
+    /// RESULT::TRIE_ROWS for `SELECT id, vec FROM ks.t ORDER BY vec ANN OF ... LIMIT K` on
+    /// `(id int PRIMARY KEY, vec vector<float, 1536>)`: one multi-partition segment holding
+    /// `ids`, followed by `row_order` as the bytes after the live trie.
+    fn top_k_trie_rows_frame(
+        ids: &[i32],
+        segment_flags: u8,
+        segment_count: u32,
+        segment_row_count: u32,
+        row_order: &[u8],
+    ) -> Bytes {
+        use crate::frame::trie::byte_comparable::{
+            encode_clustering, encode_murmur3_decorated_key, encode_unsigned_varint,
+        };
+        use crate::frame::trie::on_disk_trie::{TrieWriteEntry, write_deletion_aware_trie};
+        use crate::frame::trie::vint::{
+            write_signed_vint, write_unsigned_vint, write_unsigned_vint_u32,
+        };
+        use crate::frame::trie::{SOURCE_PK_COMP, SOURCE_REGULAR_SIMPLE};
+
+        let mut entries = Vec::new();
+        for &id in ids {
+            let dk = encode_murmur3_decorated_key(&id.to_be_bytes());
+            let mut row_key = dk.clone();
+            row_key.extend(encode_clustering(&[], &[]).unwrap());
+            let mut cell_key = row_key.clone();
+            encode_unsigned_varint(0, &mut cell_key);
+            let mut cell = vec![9, 0, 0];
+            cell.extend(top_k_vector(id).iter().flat_map(|f| f.to_be_bytes()));
+            for (key, payload) in [(dk, vec![6]), (row_key, vec![8]), (cell_key, cell)] {
+                entries.push(TrieWriteEntry {
+                    key,
+                    descent_payload: Some(payload),
+                    ascent_payload: None,
+                });
+            }
+        }
+        let trie_bytes = write_deletion_aware_trie(&entries, &[]);
+
+        let mut frame = Vec::new();
+        types::write_int(0x0006, &mut frame);
+        top_k_metadata()
+            .serialize(&mut frame, true, false, None)
+            .unwrap();
+        frame.push(LAYOUT_VERSION_1);
+        frame.push(0); // Murmur3
+        write_unsigned_vint_u32(1, &mut frame);
+        types::write_short(0x0009, &mut frame); // INT
+        write_unsigned_vint_u32(0, &mut frame);
+        write_unsigned_vint_u32(2, &mut frame);
+        for kind in [SOURCE_PK_COMP, SOURCE_REGULAR_SIMPLE] {
+            frame.push(kind);
+            write_unsigned_vint_u32(0, &mut frame);
+        }
+        write_unsigned_vint_u32(segment_count, &mut frame);
+        frame.push(segment_flags);
+        write_unsigned_vint_u32(segment_row_count, &mut frame);
+        write_signed_vint(EncodingStats::NO_STATS.min_timestamp, &mut frame);
+        write_signed_vint(EncodingStats::NO_STATS.min_local_deletion_time, &mut frame);
+        write_unsigned_vint_u32(0, &mut frame);
+        write_unsigned_vint_u32(0, &mut frame); // static map
+        write_unsigned_vint_u32(1, &mut frame); // regular map: 0 -> 0
+        write_unsigned_vint_u32(0, &mut frame);
+        write_unsigned_vint_u32(0, &mut frame);
+        write_unsigned_vint(trie_bytes.len() as u64, &mut frame);
+        write_unsigned_vint_u32(trie_bytes.len() as u32, &mut frame);
+        frame.extend_from_slice(&trie_bytes);
+        frame.extend_from_slice(row_order);
+        Bytes::from(frame)
+    }
+
+    fn trie_features(trie_format_version: u8) -> ProtocolFeatures {
+        let mut features = ProtocolFeatures::default();
+        features.protocol_version = ProtocolVersion::V5;
+        features.trie_format_version = trie_format_version;
+        features
+    }
+
+    #[test]
+    fn trie_rows_with_row_order_returns_top_k_in_score_order() {
+        use crate::deserialize::result::RawRowLendingIterator;
+        use crate::frame::trie::SEGMENT_FLAG_HAS_ROW_ORDER;
+
+        let score_order = [4, 1, 5, 3, 2];
+        assert_ne!(top_k_trie_order(&score_order), score_order);
+        let metadata = Arc::new(top_k_metadata());
+        let frame = top_k_trie_rows_frame(
+            &score_order,
+            SEGMENT_FLAG_HAS_ROW_ORDER,
+            1,
+            score_order.len() as u32,
+            &top_k_row_order(&score_order),
+        );
+
+        let res = Result::deserialize(frame, Some(&metadata), &trie_features(2)).unwrap();
+        let Result::Rows((rows, _paging)) = res else {
+            panic!("Expected Result::Rows for TRIE_ROWS");
+        };
+        assert_eq!(rows.rows_count(), score_order.len());
+        let typed: Vec<(i32, Vec<f32>)> = rows
+            .rows_iter::<(i32, Vec<f32>)>()
+            .unwrap()
+            .collect::<StdResult<Vec<_>, _>>()
+            .unwrap();
+        let expected: Vec<(i32, Vec<f32>)> = score_order
+            .iter()
+            .map(|&id| (id, top_k_vector(id)))
+            .collect();
+        assert_eq!(typed, expected);
+
+        let mut lending = RawRowLendingIterator::new(rows);
+        for id in score_order {
+            let mut row = lending.next().unwrap().unwrap();
+            row.next().unwrap().unwrap();
+            let vec_bytes: Vec<u8> = top_k_vector(id)
+                .iter()
+                .flat_map(|f| f.to_be_bytes())
+                .collect();
+            assert_eq!(
+                row.next().unwrap().unwrap().slice.unwrap().as_slice(),
+                vec_bytes.as_slice()
+            );
+        }
+        assert!(lending.next().is_none());
+    }
+
+    #[test]
+    fn trie_rows_rejects_invalid_row_order() {
+        use crate::frame::trie::SEGMENT_FLAG_HAS_ROW_ORDER;
+
+        let ids = [4, 1, 5, 3, 2];
+        let count = ids.len() as u32;
+        let metadata = Arc::new(top_k_metadata());
+        let valid_order = top_k_row_order(&ids);
+        let flag = SEGMENT_FLAG_HAS_ROW_ORDER;
+        let cases: Vec<(&str, u8, Bytes, &str)> = vec![
+            (
+                "TRIE_FORMAT=1",
+                1,
+                top_k_trie_rows_frame(&ids, flag, 1, count, &valid_order),
+                "requires TRIE_FORMAT=2",
+            ),
+            (
+                "two segments",
+                2,
+                top_k_trie_rows_frame(&ids, flag, 2, count, &valid_order),
+                "requires exactly one segment",
+            ),
+            (
+                "duplicate index",
+                2,
+                top_k_trie_rows_frame(&ids, flag, 1, count, &[0, 1, 2, 1, 4]),
+                "Duplicate TRIE_ROWS row order index 1",
+            ),
+            (
+                "index out of range",
+                2,
+                top_k_trie_rows_frame(&ids, flag, 1, count, &[0, 1, 2, 3, 5]),
+                "index 5 out of range",
+            ),
+            (
+                "fewer entries than rows",
+                2,
+                top_k_trie_rows_frame(&ids, flag, 1, count, &[0, 1, 2]),
+                "exceeds remaining frame bytes",
+            ),
+            (
+                "truncated last entry",
+                2,
+                top_k_trie_rows_frame(&ids, flag, 1, count, &[0, 1, 2, 3, 0x80]),
+                "Truncated unsigned vint",
+            ),
+            (
+                "row count larger than the frame",
+                2,
+                top_k_trie_rows_frame(&ids, flag, 1, i32::MAX as u32, &valid_order),
+                "exceeds remaining frame bytes",
+            ),
+            (
+                "unknown flag 0x10",
+                2,
+                top_k_trie_rows_frame(&ids, 0x10, 1, count, &[]),
+                "Unknown TRIE_ROWS segment flags: 0x10",
+            ),
+        ];
+        for (case, version, frame, expected) in cases {
+            let err = Result::deserialize(frame, Some(&metadata), &trie_features(version))
+                .expect_err(case);
+            let CqlResultParseError::ResultMetadataParseError(
+                ResultMetadataAndRowsCountParseError::TrieRowsParseError(msg),
+            ) = &err
+            else {
+                panic!("{case}: unexpected error {err:?}");
+            };
+            assert!(msg.contains(expected), "{case}: {msg}");
+        }
     }
 }

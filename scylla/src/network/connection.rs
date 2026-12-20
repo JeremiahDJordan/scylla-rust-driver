@@ -1214,7 +1214,7 @@ impl Connection {
                 // template and !is_confirmed_lwt preserves LWT semantics while
                 // allowing TRIE_MUTATION on ordinary writes.
                 let trie_request = if !disable_trie_for_attempt
-                    && self.features.protocol_features.trie_format_supported
+                    && self.features.protocol_features.is_trie_format_enabled()
                     && !prepared_statement.is_confirmed_lwt()
                     && let Some(tpl) = prepared_statement.get_trie_write_template()
                 {
@@ -1408,12 +1408,12 @@ impl Connection {
         };
         let timestamp = batch.get_timestamp().or_else(get_timestamp_from_gen);
 
-        // Try CEP-57 TRIE_MUTATION batch path when TRIE_FORMAT=1 is negotiated on this connection,
+        // Try CEP-57 TRIE_MUTATION batch path when TRIE_FORMAT is negotiated on this connection,
         // batch is non-counter, every statement is prepared as a non-LWT write with a valid
         // TrieWriteTemplate, and no two entries target the same (table_id, raw_pk).
         // ExecutionProfile carries a default serial_consistency for LWTs, so eligibility is gated
         // on !is_confirmed_lwt() and template presence rather than serial_consistency.is_none().
-        let can_try_trie_batch = self.features.protocol_features.trie_format_supported
+        let can_try_trie_batch = self.features.protocol_features.is_trie_format_enabled()
             && !batch.statements.is_empty()
             && batch.get_type() != batch::BatchType::Counter
             && batch.statements.iter().all(|s| match s {
@@ -2725,7 +2725,7 @@ async fn open_connection_with_version(
     let mut protocol_features = ProtocolFeatures::parse_from_supported(&supported.options);
     protocol_features.protocol_version = protocol_version;
     if !config.trie_format_enabled || protocol_version < ProtocolVersion::V5 {
-        protocol_features.trie_format_supported = false;
+        protocol_features.trie_format_version = 0;
     }
 
     // At the beginning, Connection assumes no sharding and no protocol extensions;
@@ -4739,8 +4739,10 @@ mod tests {
     fn trie_format_feature_does_not_mark_connection_as_scylladb() {
         let mut features = super::ConnectionFeatures::default();
         features.protocol_features.protocol_version = super::ProtocolVersion::V5;
-        features.protocol_features.trie_format_supported = true;
-        assert!(!features.is_to_scylladb());
+        for version in [1, 2] {
+            features.protocol_features.trie_format_version = version;
+            assert!(!features.is_to_scylladb());
+        }
     }
 
     #[tokio::test]
@@ -4821,7 +4823,7 @@ mod tests {
         let mut cfg = v5_config();
         cfg.trie_format_enabled = true;
         let (connection, _) = open_connection(&endpoint, None, &cfg).await.unwrap();
-        assert!(connection.features.protocol_features.trie_format_supported);
+        assert_eq!(connection.features.protocol_features.trie_format_version, 1);
 
         let stmt: PreparedStatement = connection
             .prepare(&Statement::new("INSERT INTO ks.t (pk, v) VALUES (?, ?)"))
@@ -4888,5 +4890,190 @@ mod tests {
             "Single write, unlogged batch, and logged batch should dispatch TRIE_MUTATION (opcode 0x11) despite default serial_consistency"
         );
         server.abort();
+    }
+
+    fn trie_format_supported_body(versions: Option<&[&str]>) -> Vec<u8> {
+        let mut supported = Vec::new();
+        match versions {
+            None => wire::write_short(0, &mut supported),
+            Some(versions) => {
+                wire::write_short(1, &mut supported);
+                wire::write_string("TRIE_FORMAT", &mut supported).unwrap();
+                wire::write_short(versions.len() as u16, &mut supported);
+                for v in versions {
+                    wire::write_string(v, &mut supported).unwrap();
+                }
+            }
+        }
+        supported
+    }
+
+    async fn open_trie_connection(
+        advertised: Option<&[&str]>,
+        trie_format_enabled: bool,
+        handle: impl FnMut(u8, &[u8]) -> (u8, Vec<u8>) + Send + 'static,
+    ) -> (Connection, Received, tokio::task::JoinHandle<()>) {
+        let (listener, endpoint) = v5_listener().await;
+        let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server = tokio::spawn(fake_v5_server_with_supported(
+            listener,
+            trie_format_supported_body(advertised),
+            (0x02, Vec::new()),
+            Duration::ZERO,
+            handle,
+            Arc::clone(&received),
+        ));
+        let mut cfg = v5_config();
+        cfg.trie_format_enabled = trie_format_enabled;
+        let (connection, _) = open_connection(&endpoint, None, &cfg).await.unwrap();
+        (connection, received, server)
+    }
+
+    /// Opens a connection to a server advertising `advertised` and returns the negotiated
+    /// `TRIE_FORMAT` version and the value sent in STARTUP.
+    async fn negotiate_trie_format(
+        advertised: Option<&[&str]>,
+        trie_format_enabled: bool,
+    ) -> (u8, Option<String>) {
+        let (connection, received, server) =
+            open_trie_connection(advertised, trie_format_enabled, |opcode, _| {
+                panic!("unexpected opcode {opcode}")
+            })
+            .await;
+        let startup = received
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| !r.0 && r.1 == 0x01)
+            .map(|r| r.2.clone())
+            .unwrap();
+        server.abort();
+        let mut options = types::read_string_map(&mut startup.as_slice()).unwrap();
+        (
+            connection.features.protocol_features.trie_format_version,
+            options.remove("TRIE_FORMAT"),
+        )
+    }
+
+    #[tokio::test]
+    async fn trie_format_negotiates_highest_advertised_version() {
+        setup_tracing();
+        let two = Some("2".to_string());
+        let one = Some("1".to_string());
+        assert_eq!(
+            negotiate_trie_format(Some(&["1", "2"]), true).await,
+            (2, two.clone())
+        );
+        assert_eq!(negotiate_trie_format(Some(&["2"]), true).await, (2, two));
+        assert_eq!(negotiate_trie_format(Some(&["1"]), true).await, (1, one));
+        assert_eq!(negotiate_trie_format(None, true).await, (0, None));
+        assert_eq!(
+            negotiate_trie_format(Some(&["1", "2"]), false).await,
+            (0, None)
+        );
+    }
+
+    /// RESULT::TRIE_ROWS for `(pk int PRIMARY KEY, v int)` holding `pks`, one multi-partition
+    /// segment whose row order reverses the trie order. Returns the body and the `(pk, v)`
+    /// rows in that order.
+    fn reversed_trie_rows_result(pks: &[i32]) -> (Vec<u8>, Vec<(i32, i32)>) {
+        use crate::frame::trie::byte_comparable::{
+            encode_clustering, encode_murmur3_decorated_key, encode_unsigned_varint,
+        };
+        use crate::frame::trie::on_disk_trie::{TrieWriteEntry, write_deletion_aware_trie};
+        use crate::frame::trie::vint::{write_unsigned_vint, write_unsigned_vint_u32};
+        use crate::frame::trie::{
+            LAYOUT_VERSION_1, SEGMENT_FLAG_HAS_ROW_ORDER, SOURCE_PK_COMP, SOURCE_REGULAR_SIMPLE,
+        };
+
+        let mut entries = Vec::new();
+        for &pk in pks {
+            let dk = encode_murmur3_decorated_key(&pk.to_be_bytes());
+            let mut row_key = dk.clone();
+            row_key.extend(encode_clustering(&[], &[]).unwrap());
+            let mut cell_key = row_key.clone();
+            encode_unsigned_varint(0, &mut cell_key);
+            let mut cell = vec![9, 0, 0];
+            cell.extend((pk * 10).to_be_bytes());
+            for (key, payload) in [(dk, vec![6]), (row_key, vec![8]), (cell_key, cell)] {
+                entries.push(TrieWriteEntry {
+                    key,
+                    descent_payload: Some(payload),
+                    ascent_payload: None,
+                });
+            }
+        }
+        let trie_bytes = write_deletion_aware_trie(&entries, &[]);
+        let mut trie_order = pks.to_vec();
+        trie_order.sort_by_key(|pk| encode_murmur3_decorated_key(&pk.to_be_bytes()));
+
+        let mut b = 6_i32.to_be_bytes().to_vec(); // RESULT kind = TRIE_ROWS
+        wire::write_int(0x0001, &mut b); // GLOBAL_TABLES_SPEC
+        wire::write_int(2, &mut b);
+        wire::write_string("ks", &mut b).unwrap();
+        wire::write_string("t", &mut b).unwrap();
+        for name in ["pk", "v"] {
+            wire::write_string(name, &mut b).unwrap();
+            wire::write_short(0x0009, &mut b); // INT
+        }
+        b.push(LAYOUT_VERSION_1);
+        b.push(0); // Murmur3
+        write_unsigned_vint_u32(1, &mut b);
+        wire::write_short(0x0009, &mut b); // INT
+        write_unsigned_vint_u32(0, &mut b);
+        write_unsigned_vint_u32(2, &mut b);
+        for kind in [SOURCE_PK_COMP, SOURCE_REGULAR_SIMPLE] {
+            b.push(kind);
+            write_unsigned_vint_u32(0, &mut b);
+        }
+        write_unsigned_vint_u32(1, &mut b); // segments
+        b.push(SEGMENT_FLAG_HAS_ROW_ORDER);
+        write_unsigned_vint_u32(pks.len() as u32, &mut b);
+        b.extend([0, 0, 0]); // encoding stats
+        write_unsigned_vint_u32(0, &mut b); // static map
+        write_unsigned_vint_u32(1, &mut b); // regular map: 0 -> 0
+        write_unsigned_vint_u32(0, &mut b);
+        write_unsigned_vint_u32(0, &mut b);
+        write_unsigned_vint(trie_bytes.len() as u64, &mut b);
+        write_unsigned_vint_u32(trie_bytes.len() as u32, &mut b);
+        b.extend_from_slice(&trie_bytes);
+        for idx in (0..pks.len() as u32).rev() {
+            write_unsigned_vint_u32(idx, &mut b);
+        }
+        let rows = trie_order.iter().rev().map(|&pk| (pk, pk * 10)).collect();
+        (b, rows)
+    }
+
+    #[tokio::test]
+    async fn row_ordered_trie_rows_rejected_unless_trie_format_2() {
+        setup_tracing();
+        let (body, expected) = reversed_trie_rows_result(&[1, 2, 3, 4]);
+        for advertised in [&["1", "2"][..], &["1"][..]] {
+            let body = body.clone();
+            let (connection, _received, server) =
+                open_trie_connection(Some(advertised), true, move |opcode, _| match opcode {
+                    0x07 => (0x08, body.clone()),
+                    opcode => panic!("unexpected opcode {opcode}"),
+                })
+                .await;
+            let result = connection
+                .query_unpaged(&Statement::new("SELECT pk, v FROM ks.t"))
+                .await;
+            if connection.features.protocol_features.trie_format_version == 2 {
+                let rows: Vec<(i32, i32)> = result
+                    .unwrap()
+                    .into_rows_result()
+                    .unwrap()
+                    .rows::<(i32, i32)>()
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                assert_eq!(rows, expected);
+            } else {
+                let err = result.unwrap_err().to_string();
+                assert!(err.contains("requires TRIE_FORMAT=2"), "{err}");
+            }
+            server.abort();
+        }
     }
 }

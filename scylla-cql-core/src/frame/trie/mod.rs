@@ -46,6 +46,11 @@ pub const COMPLEX_UDT: u8 = 3;
 pub const SEGMENT_FLAG_SINGLE_PARTITION: u8 = 1 << 0;
 pub const SEGMENT_FLAG_REVERSED: u8 = 1 << 1;
 pub const SEGMENT_FLAG_HAS_STATIC_ROW: u8 = 1 << 2;
+pub const SEGMENT_FLAG_HAS_ROW_ORDER: u8 = 1 << 3;
+pub const SEGMENT_FLAGS_KNOWN: u8 = SEGMENT_FLAG_SINGLE_PARTITION
+    | SEGMENT_FLAG_REVERSED
+    | SEGMENT_FLAG_HAS_STATIC_ROW
+    | SEGMENT_FLAG_HAS_ROW_ORDER;
 
 pub const TEMPLATE_KIND_INSERT: u8 = 0;
 pub const TEMPLATE_KIND_UPDATE: u8 = 1;
@@ -105,6 +110,9 @@ pub struct TrieSegment {
     pub regular_trie_to_layout: HashMap<usize, usize>,
     pub live_trie_root_pos: usize,
     pub live_trie_bytes: Bytes,
+    /// Result order of the segment's rows (`SEGMENT_FLAG_HAS_ROW_ORDER`): `row_order[i]` is
+    /// the index, in trie (primary key) order, of the i-th row returned.
+    pub row_order: Option<Vec<u32>>,
 }
 
 impl TrieSegment {
@@ -316,6 +324,9 @@ fn decode_all_segments(
                 seg.segment_row_count
             ));
         }
+        if let Some(order) = &seg.row_order {
+            apply_row_order(&mut cells, before_rows * cols_per_row, cols_per_row, order)?;
+        }
     }
 
     Ok(DecodedTrieIndex {
@@ -324,6 +335,31 @@ fn decode_all_segments(
         cols_per_row,
         row_count,
     })
+}
+
+/// Reorders the rows stored in `cells[start..]` (decoded in trie order) into `order`.
+fn apply_row_order(
+    cells: &mut Vec<TrieCellRef>,
+    start: usize,
+    cols_per_row: usize,
+    order: &[u32],
+) -> Result<(), String> {
+    let trie_ordered = cells.split_off(start);
+    let row_count = trie_ordered.len() / cols_per_row.max(1);
+    if order.len() != row_count {
+        return Err(format!(
+            "TRIE_ROWS row order has {} entries for {row_count} rows",
+            order.len()
+        ));
+    }
+    for &idx in order {
+        let idx = idx as usize;
+        if idx >= row_count {
+            return Err(format!("TRIE_ROWS row order index {idx} out of range"));
+        }
+        cells.extend_from_slice(&trie_ordered[idx * cols_per_row..(idx + 1) * cols_per_row]);
+    }
+    Ok(())
 }
 
 fn decode_single_segment(
@@ -1836,6 +1872,7 @@ mod tests {
             regular_trie_to_layout: [(0, 0)].into_iter().collect(),
             live_trie_root_pos: root_pos,
             live_trie_bytes: trie_bytes,
+            row_order: None,
         };
         let storage = TrieRowsStorage::new(layout, vec![seg]);
         let ts = TableSpec::borrowed("ks", "t");
@@ -1949,6 +1986,7 @@ mod tests {
             regular_trie_to_layout: [(0, 0)].into_iter().collect(),
             live_trie_root_pos: root_pos,
             live_trie_bytes: trie_bytes,
+            row_order: None,
         };
         let storage = TrieRowsStorage::new(layout, vec![seg]);
         let ts = TableSpec::borrowed("ks", "t");
