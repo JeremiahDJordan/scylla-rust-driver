@@ -9,11 +9,12 @@
 //! lengths. All integers of the framing are little-endian. See section 2 of
 //! <https://github.com/apache/cassandra/blob/trunk/doc/native_protocol_v5.spec>.
 
-use bytes::{Buf, Bytes, BytesMut};
-use lz4_flex::block::CompressTable;
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use lz4_flex::block::{CompressTable, DecompressError};
+use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use super::frame_errors::FrameHeaderParseError;
+use super::frame_errors::{FrameBodyExtensionsParseError, FrameHeaderParseError};
 use super::response::ResponseOpcode;
 use super::{
     FrameParams, HEADER_SIZE as ENVELOPE_HEADER_SIZE, VOID_RESULT_BODY, lz4_decompress,
@@ -75,6 +76,9 @@ struct Lz4Encoder {
     /// The open segment's uncompressed payload.
     payload: Vec<u8>,
 }
+
+/// Maximum buffer capacity retained in `Lz4Encoder::payload` between segments.
+const KEPT_PAYLOAD_CAPACITY: usize = 64 * 1024;
 
 impl Lz4Encoder {
     fn table<'a>(
@@ -141,6 +145,7 @@ impl SegmentEncoder {
                     let table = Lz4Encoder::table(small_table, large_table, payload.len());
                     Self::write_lz4(table, payload, true, out);
                     payload.clear();
+                    payload.shrink_to(KEPT_PAYLOAD_CAPACITY);
                 }
             }
             None => {
@@ -230,20 +235,101 @@ impl SegmentEncoder {
     }
 }
 
-/// A decoded segment payload.
+/// A segment payload with verified checksums.
 #[derive(Debug)]
 pub struct SegmentPayload {
-    /// The uncompressed payload.
-    pub payload: Bytes,
+    payload: Bytes,
+    /// Uncompressed LZ4 payload length, or `None` if not compressed.
+    uncompressed_len: Option<usize>,
     /// Whether the payload holds whole envelopes.
     pub self_contained: bool,
 }
 
-/// Reads one segment from `reader` and checks its checksums.
-pub async fn read_segment(
+/// Verifies that an LZ4 segment decompressed to the exact length declared in its
+/// header. `decompress_into` already fails when the output exceeds `len`, so a
+/// mismatch here means the block produced fewer bytes than declared.
+fn check_decompressed_len(decompressed: usize, len: usize) -> Result<(), DecompressError> {
+    if decompressed == len {
+        Ok(())
+    } else {
+        Err(DecompressError::ExpectedAnotherByte)
+    }
+}
+
+impl SegmentPayload {
+    /// Returns the payload bytes, decompressing them if needed.
+    pub fn into_bytes(self) -> Result<Bytes, DecompressError> {
+        match self.uncompressed_len {
+            None => Ok(self.payload),
+            Some(len) => {
+                let payload = lz4_decompress(&self.payload, len)?;
+                check_decompressed_len(payload.len(), len)?;
+                Ok(payload.into())
+            }
+        }
+    }
+
+    /// Appends the payload to `out`, decompressing it if needed.
+    fn append_to(&self, out: &mut BytesMut) -> Result<(), DecompressError> {
+        let Some(len) = self.uncompressed_len else {
+            out.extend_from_slice(&self.payload);
+            return Ok(());
+        };
+        let start = out.len();
+        out.resize(start + len, 0);
+        let result = lz4_flex::block::decompress_into(&self.payload, &mut out[start..])
+            .and_then(|decompressed| check_decompressed_len(decompressed, len));
+        if result.is_err() {
+            out.truncate(start);
+        }
+        result
+    }
+
+    /// Returns the header of the first envelope in the payload, if available without
+    /// decompressing the segment.
+    ///
+    /// Returns `None` if the payload is shorter than a header or if an LZ4 block's
+    /// leading literal run does not cover the full header.
+    fn first_envelope_header(&self) -> Option<[u8; ENVELOPE_HEADER_SIZE]> {
+        if self.uncompressed_len.is_none() {
+            return self.payload.first_chunk().copied();
+        }
+        let (token, mut block) = self.payload.split_first()?;
+        let literals = usize::from(token >> 4);
+        if literals == 15 {
+            // Skip extended literal-length bytes (255s terminated by a byte < 255).
+            let end = block.iter().position(|&b| b != 255)?;
+            block = &block[end + 1..];
+        } else if literals < ENVELOPE_HEADER_SIZE {
+            return None;
+        }
+        block.first_chunk().copied()
+    }
+
+    /// Returns the envelope header if this is a compressed self-contained segment
+    /// containing a single envelope whose header is readable from the leading LZ4
+    /// literals.
+    fn single_envelope_header(&self) -> Option<[u8; ENVELOPE_HEADER_SIZE]> {
+        let uncompressed_len = self.uncompressed_len.filter(|_| self.self_contained)?;
+        let header = self.first_envelope_header()?;
+        let body_len = u32::from_be_bytes(*header.last_chunk()?) as usize;
+        (ENVELOPE_HEADER_SIZE + body_len == uncompressed_len).then_some(header)
+    }
+}
+
+struct SegmentHeader {
+    /// Payload length on the wire.
+    wire_len: usize,
+    /// Uncompressed LZ4 payload length, or `None` if not compressed.
+    uncompressed_len: Option<usize>,
+    self_contained: bool,
+}
+
+/// Reads a segment header and verifies its checksum.
+async fn read_header(
     reader: &mut (impl AsyncRead + Unpin),
     lz4: bool,
-) -> Result<SegmentPayload, FrameHeaderParseError> {
+) -> Result<SegmentHeader, FrameHeaderParseError> {
     let header_size = if lz4 { LZ4_HEADER_SIZE } else { HEADER_SIZE };
     let mut raw_header = [0u8; LZ4_HEADER_SIZE];
     reader
@@ -261,49 +347,99 @@ pub async fn read_segment(
             computed: computed_crc,
         });
     }
-    let length_mask = (1 << 17) - 1;
-    let (wire_len, uncompressed_len, self_contained) = if lz4 {
-        (
-            (contents & length_mask) as usize,
-            ((contents >> 17) & length_mask) as usize,
-            contents & (1 << 34) != 0,
-        )
-    } else {
-        (
-            (contents & length_mask) as usize,
-            0,
-            contents & (1 << 17) != 0,
-        )
-    };
 
-    let mut raw = vec![0u8; wire_len + TRAILER_SIZE];
-    reader
-        .read_exact(&mut raw)
-        .await
-        .map_err(|err| FrameHeaderParseError::BodyChunkIoError(raw.len(), err))?;
-    let received_crc = u32::from_le_bytes(raw[wire_len..].try_into().unwrap());
-    raw.truncate(wire_len);
-    let computed_crc = crc32(&raw);
-    if received_crc != computed_crc {
-        return Err(FrameHeaderParseError::SegmentPayloadChecksumMismatch {
-            received: received_crc,
-            computed: computed_crc,
-        });
+    let len_at = |shift: u32| (contents >> shift) as usize & MAX_PAYLOAD_SIZE;
+    // In LZ4 mode, an uncompressed length of 0 means the payload is stored uncompressed.
+    let (uncompressed_len, self_contained_bit) = if lz4 { (len_at(17), 34) } else { (0, 17) };
+    Ok(SegmentHeader {
+        wire_len: len_at(0),
+        uncompressed_len: (uncompressed_len != 0).then_some(uncompressed_len),
+        self_contained: contents & (1 << self_contained_bit) != 0,
+    })
+}
+
+/// Reads a payload of `len` bytes and appends it to `out` once its checksum is verified.
+async fn read_payload(
+    reader: &mut (impl AsyncRead + Unpin),
+    out: &mut BytesMut,
+    len: usize,
+) -> Result<(), FrameHeaderParseError> {
+    out.reserve(len + TRAILER_SIZE);
+    // Read into `out`'s spare capacity via a split-off tail so `out` stays
+    // unchanged on error or cancellation, and reattach it without copying once
+    // the checksum passes.
+    let mut tail = out.split_off(out.len());
+    let mut rest = (&mut tail).limit(len + TRAILER_SIZE);
+    while rest.has_remaining_mut() {
+        let result = match reader.read_buf(&mut rest).await {
+            Ok(0) => Err(std::io::ErrorKind::UnexpectedEof.into()),
+            result => result,
+        };
+        result.map_err(|err| FrameHeaderParseError::BodyChunkIoError(rest.remaining_mut(), err))?;
     }
-    let payload = if uncompressed_len == 0 {
-        raw
-    } else {
-        lz4_decompress(&raw, uncompressed_len)
-            .map_err(|err| FrameHeaderParseError::SegmentDecompressError(err.to_string()))?
-    };
+    let (payload, trailer) = tail.split_at(len);
+    let received = u32::from_le_bytes(trailer.try_into().unwrap());
+    let computed = crc32(payload);
+    if received != computed {
+        return Err(FrameHeaderParseError::SegmentPayloadChecksumMismatch { received, computed });
+    }
+    tail.truncate(len);
+    out.unsplit(tail);
+    Ok(())
+}
+
+/// Reads one segment from `reader` and verifies its checksums.
+pub async fn read_segment(
+    reader: &mut (impl AsyncRead + Unpin),
+    lz4: bool,
+) -> Result<SegmentPayload, FrameHeaderParseError> {
+    let header = read_header(reader, lz4).await?;
+    read_segment_payload(reader, header).await
+}
+
+async fn read_segment_payload(
+    reader: &mut (impl AsyncRead + Unpin),
+    header: SegmentHeader,
+) -> Result<SegmentPayload, FrameHeaderParseError> {
+    let mut payload = BytesMut::with_capacity(header.wire_len + TRAILER_SIZE);
+    read_payload(reader, &mut payload, header.wire_len).await?;
     Ok(SegmentPayload {
-        payload: payload.into(),
-        self_contained,
+        payload: payload.freeze(),
+        uncompressed_len: header.uncompressed_len,
+        self_contained: header.self_contained,
     })
 }
 
 /// A response envelope taken out of a segment payload.
-pub type ResponseEnvelope = (FrameParams, ResponseOpcode, Bytes);
+pub type ResponseEnvelope = (FrameParams, ResponseOpcode, ResponseBody);
+
+/// The body of a response envelope.
+#[derive(Debug)]
+pub enum ResponseBody {
+    /// Uncompressed response body bytes.
+    Bytes(Bytes),
+    /// A still-compressed segment containing only this envelope.
+    ///
+    /// Decompression is deferred to the task awaiting the response so it does
+    /// not block the connection reader from dispatching other responses.
+    Segment(SegmentPayload),
+}
+
+impl ResponseBody {
+    /// Returns the body bytes, decompressing the segment if needed.
+    pub fn into_bytes(self) -> Result<Bytes, FrameBodyExtensionsParseError> {
+        match self {
+            Self::Bytes(body) => Ok(body),
+            Self::Segment(segment) => {
+                let mut envelope = segment.into_bytes().map_err(|err| {
+                    FrameBodyExtensionsParseError::Lz4DecompressError(Arc::new(err))
+                })?;
+                envelope.advance(envelope.len().min(ENVELOPE_HEADER_SIZE));
+                Ok(envelope)
+            }
+        }
+    }
+}
 
 /// Takes response envelopes out of segment payloads.
 #[derive(Default)]
@@ -312,12 +448,35 @@ pub struct EnvelopeAssembler {
     payload: Bytes,
     /// The parts received so far of an envelope split over several segments.
     partial: BytesMut,
+    /// An envelope whose segment is still compressed.
+    compressed: Option<ResponseEnvelope>,
 }
 
 impl EnvelopeAssembler {
-    /// Adds the payload of the next segment. Call it when
-    /// [`next_envelope`](Self::next_envelope) returns `None`.
-    pub fn push(&mut self, segment: SegmentPayload) -> Result<(), FrameHeaderParseError> {
+    /// Reads the next segment from `reader` and feeds it into the assembler.
+    /// Call this once [`next_envelope`](Self::next_envelope) returns `None`.
+    ///
+    /// Uncompressed continuation segments of a split envelope are read directly
+    /// into the assembly buffer; the first segment (which supplies the envelope
+    /// length) and compressed segments are read into a separate buffer first.
+    ///
+    /// Not cancel-safe: if this fails or is dropped mid-read, `reader` is left
+    /// at an arbitrary byte offset and must not be reused, though no unverified
+    /// segment bytes are added to the assembler.
+    pub async fn read_segment(
+        &mut self,
+        reader: &mut (impl AsyncRead + Unpin),
+        lz4: bool,
+    ) -> Result<(), FrameHeaderParseError> {
+        let header = read_header(reader, lz4).await?;
+        if header.self_contained || header.uncompressed_len.is_some() || self.partial.is_empty() {
+            return self.push(read_segment_payload(reader, header).await?);
+        }
+        read_payload(reader, &mut self.partial, header.wire_len).await
+    }
+
+    /// Adds the payload of the next segment.
+    fn push(&mut self, segment: SegmentPayload) -> Result<(), FrameHeaderParseError> {
         debug_assert!(self.payload.is_empty());
         if segment.self_contained {
             if !self.partial.is_empty() {
@@ -325,16 +484,34 @@ impl EnvelopeAssembler {
                     "self-contained segment in the middle of a split message",
                 ));
             }
-            self.payload = segment.payload;
+            if let Some(header) = segment.single_envelope_header() {
+                let (params, opcode, _) = parse_envelope_header(header)?;
+                self.compressed = Some((params, opcode, ResponseBody::Segment(segment)));
+                return Ok(());
+            }
+            self.payload = decompress(segment)?;
         } else {
             // A part of a single large envelope.
-            self.partial.extend_from_slice(&segment.payload);
+            if self.partial.is_empty()
+                && let Some(header) = segment.first_envelope_header()
+            {
+                let (_, _, length) = parse_envelope_header(header)?;
+                // Leave room for the final segment's CRC32 trailer read by `read_payload`.
+                self.partial =
+                    BytesMut::with_capacity(ENVELOPE_HEADER_SIZE + length + TRAILER_SIZE);
+            }
+            segment
+                .append_to(&mut self.partial)
+                .map_err(|err| FrameHeaderParseError::SegmentDecompressError(err.to_string()))?;
         }
         Ok(())
     }
 
     /// The next whole envelope, if the segments added so far hold one.
     pub fn next_envelope(&mut self) -> Result<Option<ResponseEnvelope>, FrameHeaderParseError> {
+        if let Some(envelope) = self.compressed.take() {
+            return Ok(Some(envelope));
+        }
         if self.payload.has_remaining() {
             let envelope = take_envelope(&mut self.payload)?.ok_or(
                 FrameHeaderParseError::MalformedSegment(
@@ -365,6 +542,12 @@ impl EnvelopeAssembler {
     }
 }
 
+fn decompress(segment: SegmentPayload) -> Result<Bytes, FrameHeaderParseError> {
+    segment
+        .into_bytes()
+        .map_err(|err| FrameHeaderParseError::SegmentDecompressError(err.to_string()))
+}
+
 /// Takes one whole envelope off the front of `buf`, or returns `None` and
 /// leaves `buf` as it is if it holds only part of one.
 fn take_envelope(buf: &mut Bytes) -> Result<Option<ResponseEnvelope>, FrameHeaderParseError> {
@@ -384,12 +567,13 @@ fn take_envelope(buf: &mut Bytes) -> Result<Option<ResponseEnvelope>, FrameHeade
     } else {
         buf.split_to(length)
     };
-    Ok(Some((params, opcode, body)))
+    Ok(Some((params, opcode, ResponseBody::Bytes(body))))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncWriteExt, BufReader};
 
     // Reference values from the Apache Cassandra Java driver's segment decoder
     // tests, which store both checksums little-endian.
@@ -420,15 +604,13 @@ mod tests {
     }
 
     async fn decode_all(wire: &[u8], lz4: bool) -> Vec<(i16, Bytes)> {
-        let mut reader = wire;
+        let mut reader = BufReader::with_capacity(1000, wire);
         let mut assembler = EnvelopeAssembler::default();
         let mut decoded = Vec::new();
-        while !reader.is_empty() {
-            assembler
-                .push(read_segment(&mut reader, lz4).await.unwrap())
-                .unwrap();
+        while !reader.buffer().is_empty() || !reader.get_ref().is_empty() {
+            assembler.read_segment(&mut reader, lz4).await.unwrap();
             while let Some((params, _, body)) = assembler.next_envelope().unwrap() {
-                decoded.push((params.stream, body));
+                decoded.push((params.stream, body.into_bytes().unwrap()));
             }
         }
         decoded
@@ -492,7 +674,8 @@ mod tests {
         let mut reader = &wire[..];
         let mut self_contained = Vec::new();
         while !reader.is_empty() {
-            self_contained.push(read_segment(&mut reader, lz4).await.unwrap().self_contained);
+            let segment = read_segment(&mut reader, lz4).await.unwrap();
+            self_contained.push(segment.self_contained);
         }
         self_contained
     }
@@ -546,6 +729,235 @@ mod tests {
             read_segment(&mut &bad_payload[..], false).await,
             Err(FrameHeaderParseError::SegmentPayloadChecksumMismatch { .. })
         ));
+    }
+
+    // Defer decompression only when a compressed segment contains a single envelope.
+    #[tokio::test]
+    async fn single_compressed_envelope_is_decompressed_by_its_receiver() {
+        for (sizes, single) in [(&[5000][..], true), (&[5000, 10][..], false)] {
+            let mut encoder = SegmentEncoder::new(true);
+            let mut wire = Vec::new();
+            for (i, &len) in sizes.iter().enumerate() {
+                encoder.push_envelope(&envelope(i as i16, len), &mut wire);
+            }
+            encoder.finish(&mut wire);
+            let segment = read_segment(&mut &wire[..], true).await.unwrap();
+            let mut assembler = EnvelopeAssembler::default();
+            assembler.push(segment).unwrap();
+            let (params, _, body) = assembler.next_envelope().unwrap().unwrap();
+            assert_eq!(params.stream, 0);
+            assert_eq!(matches!(body, ResponseBody::Segment(_)), single);
+            assert_eq!(&body.into_bytes().unwrap()[..], &envelope(0, 5000)[9..]);
+            assert_eq!(assembler.next_envelope().unwrap().is_none(), single);
+        }
+    }
+
+    #[test]
+    fn encoder_does_not_keep_memory_of_large_payload() {
+        let mut encoder = SegmentEncoder::new(true);
+        let mut wire = Vec::new();
+        for i in 0..5 {
+            encoder.push_envelope(&envelope(i, 20_000), &mut wire);
+        }
+        encoder.finish(&mut wire);
+        let capacity = encoder.lz4.unwrap().payload.capacity();
+        assert!(capacity <= KEPT_PAYLOAD_CAPACITY, "{capacity}");
+    }
+
+    // Retaining one segment's payload must not pin memory from neighboring segments.
+    #[tokio::test]
+    async fn payload_has_memory_of_its_own_size() {
+        let mut encoder = SegmentEncoder::new(false);
+        let mut wire = Vec::new();
+        for len in [100, 100_000, 300_000, 100] {
+            encoder.push_envelope(&envelope(1, len), &mut wire);
+            encoder.finish(&mut wire);
+        }
+        let mut reader = BufReader::new(&wire[..]);
+        for len in [
+            109,
+            100_009,
+            MAX_PAYLOAD_SIZE,
+            MAX_PAYLOAD_SIZE,
+            37_867,
+            109,
+        ] {
+            let segment = read_segment(&mut reader, false).await.unwrap();
+            let payload = segment.into_bytes().unwrap().try_into_mut().unwrap();
+            assert_eq!(payload.len(), len);
+            assert!(payload.capacity() <= len + TRAILER_SIZE);
+        }
+    }
+
+    #[tokio::test]
+    async fn bad_part_of_split_envelope_is_rejected() {
+        let segment_len = HEADER_SIZE + MAX_PAYLOAD_SIZE + TRAILER_SIZE;
+        let mut encoder = SegmentEncoder::new(false);
+        let mut wire = Vec::new();
+        encoder.push_envelope(&envelope(1, 300_000), &mut wire);
+
+        // Reads segments up through `bad_part`, expecting `bad_part` to fail without yielding an envelope.
+        async fn read_bad(wire: &[u8], bad_part: usize) -> FrameHeaderParseError {
+            let mut reader = BufReader::new(wire);
+            let mut assembler = EnvelopeAssembler::default();
+            for _ in 0..bad_part {
+                assembler.read_segment(&mut reader, false).await.unwrap();
+                assert!(assembler.next_envelope().unwrap().is_none());
+            }
+            let err = assembler.read_segment(&mut reader, false).await;
+            assert!(assembler.next_envelope().unwrap().is_none());
+            err.unwrap_err()
+        }
+        for part in 0..3 {
+            let mut bad = wire.clone();
+            bad[part * segment_len + 100] ^= 0x01;
+            assert!(matches!(
+                read_bad(&bad, part).await,
+                FrameHeaderParseError::SegmentPayloadChecksumMismatch { .. }
+            ));
+            // Truncate mid-payload and right before the CRC32 trailer.
+            let end = wire.len().min((part + 1) * segment_len);
+            for missing in [100, TRAILER_SIZE] {
+                assert!(matches!(
+                    read_bad(&wire[..end - missing], part).await,
+                    FrameHeaderParseError::BodyChunkIoError(n, _) if n == missing
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn wrong_segment_after_first_part_is_rejected() {
+        let e = envelope(1, 1000);
+        let too_long = [&e[500..], &[0]].concat();
+        for (payload, self_contained) in [(&e[..], true), (&too_long, false)] {
+            let mut encoder = SegmentEncoder::new(false);
+            let mut wire = Vec::new();
+            encoder.write_segment(&e[..500], false, &mut wire);
+            encoder.write_segment(payload, self_contained, &mut wire);
+
+            let mut reader = &wire[..];
+            let mut assembler = EnvelopeAssembler::default();
+            assembler.read_segment(&mut reader, false).await.unwrap();
+            assert!(assembler.next_envelope().unwrap().is_none());
+            let result = assembler.read_segment(&mut reader, false).await;
+            assert!(matches!(
+                result.and_then(|()| assembler.next_envelope()),
+                Err(FrameHeaderParseError::MalformedSegment(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn part_of_cancelled_read_is_not_used() {
+        let segment_len = HEADER_SIZE + MAX_PAYLOAD_SIZE + TRAILER_SIZE;
+        let mut encoder = SegmentEncoder::new(false);
+        let mut wire = Vec::new();
+        encoder.push_envelope(&envelope(1, 300_000), &mut wire);
+
+        for part in 0..3 {
+            let end = wire.len().min((part + 1) * segment_len);
+            // Withhold all or part of the CRC32 trailer so the read blocks.
+            for missing in [TRAILER_SIZE, 1] {
+                let (mut server, mut reader) = tokio::io::duplex(wire.len());
+                server.write_all(&wire[..end - missing]).await.unwrap();
+                let mut assembler = EnvelopeAssembler::default();
+                for _ in 0..part {
+                    assembler.read_segment(&mut reader, false).await.unwrap();
+                }
+                tokio::select! {
+                    biased;
+                    result = assembler.read_segment(&mut reader, false) => panic!("{result:?}"),
+                    () = tokio::task::yield_now() => {}
+                }
+                assert!(assembler.next_envelope().unwrap().is_none());
+            }
+        }
+    }
+
+    /// Adjusts the uncompressed length in the leading LZ4 segment header of `wire` by `by` and updates its CRC24.
+    fn change_uncompressed_len(wire: &mut [u8], by: i64) {
+        let header = u64::from_le_bytes(*wire.first_chunk().unwrap());
+        let contents = (header & ((1 << 40) - 1)).wrapping_add_signed(by << 17);
+        let header = contents | (crc24(contents, 5) as u64) << 40;
+        put_uint_le(wire, header, LZ4_HEADER_SIZE);
+    }
+
+    #[tokio::test]
+    async fn compressed_payload_shorter_than_its_length_is_rejected() {
+        let e = envelope(1, 1000);
+        let cut = &e[..e.len() - 1];
+        let read = async |payloads: &[(&[u8], bool)]| {
+            let mut encoder = SegmentEncoder::new(true);
+            let mut wire = Vec::new();
+            let mut last = 0;
+            for &(payload, self_contained) in payloads {
+                last = wire.len();
+                encoder.write_segment(payload, self_contained, &mut wire);
+            }
+            change_uncompressed_len(&mut wire[last..], 1);
+            let mut reader = &wire[..];
+            let mut assembler = EnvelopeAssembler::default();
+            for _ in 1..payloads.len() {
+                assembler.read_segment(&mut reader, true).await.unwrap();
+            }
+            let result = assembler.read_segment(&mut reader, true).await;
+            (result, assembler.next_envelope().unwrap())
+        };
+
+        // A single-envelope segment defers decompression to the receiver.
+        let (result, envelope) = read(&[(cut, true)]).await;
+        result.unwrap();
+        let (_, _, body) = envelope.unwrap();
+        assert!(matches!(
+            body.into_bytes(),
+            Err(FrameBodyExtensionsParseError::Lz4DecompressError(_))
+        ));
+
+        // Multi-envelope segments and split-envelope parts decompress eagerly in the reader.
+        let two = [&e[..], cut].concat();
+        for payloads in [
+            &[(&two[..], true)][..],
+            &[(&e[..500], false), (&cut[500..], false)],
+        ] {
+            let (result, envelope) = read(payloads).await;
+            assert!(matches!(
+                result,
+                Err(FrameHeaderParseError::SegmentDecompressError(_))
+            ));
+            assert!(envelope.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn compressed_part_with_wrong_length_is_rejected() {
+        let mut encoder = SegmentEncoder::new(true);
+        let mut wire = Vec::new();
+        encoder.push_envelope(&envelope(1, 300_000), &mut wire);
+        let mut start = 0;
+        for part in 0..3 {
+            let header = u64::from_le_bytes(*wire[start..].first_chunk().unwrap());
+            let mut bad = wire.clone();
+            change_uncompressed_len(&mut bad[start..], -1);
+
+            let mut reader = &bad[..];
+            let mut assembler = EnvelopeAssembler::default();
+            for i in 0..=part {
+                let segment = read_segment(&mut reader, true).await.unwrap();
+                let result = assembler.push(segment);
+                if i < part {
+                    result.unwrap();
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(FrameHeaderParseError::SegmentDecompressError(_))
+                    ));
+                }
+                assert!(assembler.next_envelope().unwrap().is_none());
+            }
+            start += LZ4_HEADER_SIZE + (header as usize & MAX_PAYLOAD_SIZE) + TRAILER_SIZE;
+        }
+        assert_eq!(start, wire.len());
     }
 
     #[tokio::test]
