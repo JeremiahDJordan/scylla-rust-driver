@@ -124,7 +124,9 @@ fn read_trie_column<'frame>(
 impl<'frame, 'metadata> Iterator for ColumnIterator<'frame, 'metadata> {
     type Item = Result<RawColumn<'frame, 'metadata>, DeserializationError>;
 
-    #[inline]
+    // Its size is close to the compiler's limit for inlining, and a call for each value costs
+    // more than reading it.
+    #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
         let spec = self.specs.next()?;
         let column_index = self
