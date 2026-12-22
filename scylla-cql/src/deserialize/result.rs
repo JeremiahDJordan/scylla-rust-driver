@@ -60,44 +60,8 @@ impl RawRowLendingIterator {
     pub fn next(&mut self) -> Option<Result<ColumnIterator<'_, '_>, DeserializationError>> {
         self.remaining = self.remaining.checked_sub(1)?;
 
-        if let Some(ref storage) = self.trie_rows {
-            let specs = self.metadata.inner().col_specs();
-            let idx = match storage.ensure_decoded(specs) {
-                Ok(idx) => idx,
-                Err(msg) => {
-                    return Some(Err(mk_deser_err::<Self>(
-                        BuiltinDeserializationErrorKind::RawColumnDeserializationFailed {
-                            column_index: 0,
-                            column_name: specs
-                                .first()
-                                .map(|s| s.name().to_owned())
-                                .unwrap_or_default(),
-                            err: DeserializationError::new(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                msg,
-                            )),
-                        },
-                    )));
-                }
-            };
-            if self.trie_row_idx >= idx.row_count {
-                return Some(Err(mk_deser_err::<Self>(
-                    BuiltinDeserializationErrorKind::RawColumnDeserializationFailed {
-                        column_index: 0,
-                        column_name: specs
-                            .first()
-                            .map(|s| s.name().to_owned())
-                            .unwrap_or_default(),
-                        err: DeserializationError::new(std::io::Error::new(
-                            std::io::ErrorKind::UnexpectedEof,
-                            format!("TRIE_ROWS decoded {} rows, expected more", idx.row_count),
-                        )),
-                    },
-                )));
-            }
-            let offset = self.trie_row_idx * idx.cols_per_row;
-            self.trie_row_idx += 1;
-            return Some(Ok(ColumnIterator::new_trie(specs, storage, idx, offset)));
+        if self.trie_rows.is_some() {
+            return self.next_trie_row();
         }
 
         // First create the slice encompassing the whole frame.
@@ -128,6 +92,38 @@ impl RawRowLendingIterator {
         }
 
         Some(Ok(iter))
+    }
+
+    // Kept out of line so `RawRowLendingIterator::next` stays small enough to inline.
+    #[inline(never)]
+    fn next_trie_row(&mut self) -> Option<Result<ColumnIterator<'_, '_>, DeserializationError>> {
+        let storage = self.trie_rows.as_ref()?;
+        let specs = self.metadata.inner().col_specs();
+        let mk_err = |kind, msg| {
+            mk_deser_err::<Self>(
+                BuiltinDeserializationErrorKind::RawColumnDeserializationFailed {
+                    column_index: 0,
+                    column_name: specs
+                        .first()
+                        .map(|s| s.name().to_owned())
+                        .unwrap_or_default(),
+                    err: DeserializationError::new(std::io::Error::new(kind, msg)),
+                },
+            )
+        };
+        let idx = match storage.ensure_decoded(specs) {
+            Ok(idx) => idx,
+            Err(msg) => return Some(Err(mk_err(std::io::ErrorKind::InvalidData, msg))),
+        };
+        if self.trie_row_idx >= idx.row_count {
+            return Some(Err(mk_err(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("TRIE_ROWS decoded {} rows, expected more", idx.row_count),
+            )));
+        }
+        let offset = self.trie_row_idx * idx.cols_per_row;
+        self.trie_row_idx += 1;
+        Some(Ok(ColumnIterator::new_trie(specs, storage, idx, offset)))
     }
 
     /// Returns the bounds on the remaining length of the iterator.
@@ -163,7 +159,7 @@ mod tests {
     };
 
     use super::super::tests::{CELL1, CELL2, serialize_cells, spec};
-    use super::RawRowLendingIterator;
+    use super::{ColumnIterator, RawRowLendingIterator};
 
     #[test]
     fn test_raw_row_lending_iterator_basic_parse() {
@@ -210,5 +206,33 @@ mod tests {
 
         iter.next().unwrap().unwrap();
         iter.next().unwrap().unwrap_err();
+    }
+
+    // Checks that RawRowLendingIterator matches RawRowIterator across all truncation points.
+    #[test]
+    fn test_raw_row_lending_iterator_malformed_row() {
+        let specs = ["b1", "b2"].map(|name| spec(name, ColumnType::Native(NativeType::Blob)));
+        let whole = serialize_cells([Some(CELL1), None, Some(CELL2), Some(CELL1)]);
+        for len in 0..=whole.len() {
+            let rows = DeserializedMetadataAndRawRows::new_for_test(
+                ResultMetadata::new_for_test(specs.len(), specs.to_vec()),
+                2,
+                whole.slice(..len),
+            );
+            let mut lending = RawRowLendingIterator::new(rows.clone());
+            for row in rows.rows_iter::<ColumnIterator>().unwrap() {
+                let columns = |row: ColumnIterator| {
+                    row.map(|c| c.unwrap().slice.map(|s| s.as_slice().to_vec()))
+                        .collect::<Vec<_>>()
+                };
+                match (row, lending.next().unwrap()) {
+                    (Ok(row), Ok(lent)) => assert_eq!(columns(row), columns(lent)),
+                    (Err(_), Err(_)) => assert!(len < whole.len()),
+                    (row, lent) => panic!("{} but {}", row.is_ok(), lent.is_ok()),
+                }
+            }
+            assert_eq!(lending.size_hint(), (0, Some(0)));
+            assert!(lending.next().is_none());
+        }
     }
 }

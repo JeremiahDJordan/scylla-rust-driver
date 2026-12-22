@@ -3,7 +3,10 @@
 //! Those yield raw rows, whose deserialization is handled by
 //! the `row` module.
 
-use super::row::{BuiltinDeserializationErrorKind, ColumnIterator, DeserializeRow, mk_deser_err};
+use super::row::{
+    BuiltinDeserializationErrorKind, ColumnIterator, DeserializeRow, mk_deser_err,
+    mk_raw_column_err,
+};
 use super::{DeserializationError, FrameSlice, TypeCheckError};
 use crate::frame::response::result::ColumnSpec;
 use crate::frame::trie::{DecodedTrieIndex, TrieRowsStorage};
@@ -77,6 +80,40 @@ impl<'frame, 'metadata> RawRowIterator<'frame, 'metadata> {
     }
 }
 
+// Kept out of line so `RawRowIterator::next` stays small enough to inline.
+#[inline(never)]
+fn next_trie_row<'frame, 'metadata>(
+    specs: &'metadata [ColumnSpec<'metadata>],
+    storage: &'frame TrieRowsStorage,
+    decoded: &mut Option<Result<&'frame DecodedTrieIndex, String>>,
+    row_idx: &mut usize,
+) -> Result<ColumnIterator<'frame, 'metadata>, DeserializationError> {
+    let mk_err = |kind, msg: String| {
+        mk_deser_err::<RawRowIterator>(
+            BuiltinDeserializationErrorKind::RawColumnDeserializationFailed {
+                column_index: 0,
+                column_name: specs
+                    .first()
+                    .map(|s| s.name().to_owned())
+                    .unwrap_or_default(),
+                err: DeserializationError::new(std::io::Error::new(kind, msg)),
+            },
+        )
+    };
+    match decoded.get_or_insert_with(|| storage.ensure_decoded(specs)) {
+        Ok(idx) if *row_idx >= idx.row_count => Err(mk_err(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("TRIE_ROWS decoded {} rows, expected more", idx.row_count),
+        )),
+        Ok(idx) => {
+            let offset = *row_idx * idx.cols_per_row;
+            *row_idx += 1;
+            Ok(ColumnIterator::new_trie(specs, storage, idx, offset))
+        }
+        Err(msg) => Err(mk_err(std::io::ErrorKind::InvalidData, msg.clone())),
+    }
+}
+
 impl<'frame, 'metadata> Iterator for RawRowIterator<'frame, 'metadata> {
     type Item = Result<ColumnIterator<'frame, 'metadata>, DeserializationError>;
 
@@ -91,13 +128,7 @@ impl<'frame, 'metadata> Iterator for RawRowIterator<'frame, 'metadata> {
                 // Skip the row here, manually
                 for (column_index, spec) in self.specs.iter().enumerate() {
                     if let Err(err) = slice.read_cql_bytes() {
-                        return Some(Err(mk_deser_err::<Self>(
-                            BuiltinDeserializationErrorKind::RawColumnDeserializationFailed {
-                                column_index,
-                                column_name: spec.name().to_owned(),
-                                err: DeserializationError::new(err),
-                            },
-                        )));
+                        return Some(Err(mk_raw_column_err::<Self>(column_index, spec, err)));
                     }
                 }
 
@@ -107,51 +138,7 @@ impl<'frame, 'metadata> Iterator for RawRowIterator<'frame, 'metadata> {
                 storage,
                 decoded,
                 row_idx,
-            } => {
-                let decoded_ref = decoded.get_or_insert_with(|| storage.ensure_decoded(self.specs));
-                match decoded_ref {
-                    Ok(idx) => {
-                        if *row_idx >= idx.row_count {
-                            return Some(Err(mk_deser_err::<Self>(
-                                BuiltinDeserializationErrorKind::RawColumnDeserializationFailed {
-                                    column_index: 0,
-                                    column_name: self
-                                        .specs
-                                        .first()
-                                        .map(|s| s.name().to_owned())
-                                        .unwrap_or_default(),
-                                    err: DeserializationError::new(std::io::Error::new(
-                                        std::io::ErrorKind::UnexpectedEof,
-                                        format!(
-                                            "TRIE_ROWS decoded {} rows, expected more",
-                                            idx.row_count
-                                        ),
-                                    )),
-                                },
-                            )));
-                        }
-                        let offset = *row_idx * idx.cols_per_row;
-                        *row_idx += 1;
-                        Some(Ok(ColumnIterator::new_trie(
-                            self.specs, storage, idx, offset,
-                        )))
-                    }
-                    Err(msg) => Some(Err(mk_deser_err::<Self>(
-                        BuiltinDeserializationErrorKind::RawColumnDeserializationFailed {
-                            column_index: 0,
-                            column_name: self
-                                .specs
-                                .first()
-                                .map(|s| s.name().to_owned())
-                                .unwrap_or_default(),
-                            err: DeserializationError::new(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                msg.clone(),
-                            )),
-                        },
-                    ))),
-                }
-            }
+            } => Some(next_trie_row(self.specs, storage, decoded, row_idx)),
         }
     }
 
@@ -233,12 +220,199 @@ impl<'frame, 'metadata, R> ExactSizeIterator for TypedRowIterator<'frame, 'metad
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use bytes::Bytes;
 
-    use crate::frame::response::result::{ColumnType, NativeType};
+    use crate::deserialize::DeserializationError;
+    use crate::deserialize::row::{
+        BuiltinDeserializationErrorKind, ColumnIterator, RawColumn, mk_deser_err,
+    };
+    use crate::frame::frame_errors::LowLevelDeserializationError;
+    use crate::frame::response::result::{ColumnSpec, ColumnType, NativeType};
+    use crate::frame::trie::{
+        DecodedTrieIndex, TrieCellRef, TrieLayoutDescriptor, TrieRowsStorage, TrieSegment,
+    };
 
-    use super::super::tests::{CELL1, CELL2, serialize_cells, spec};
+    use super::super::tests::{CELL1, CELL2, Xorshift, serialize_cells, spec};
     use super::{FrameSlice, RawRowIterator, TypedRowIterator};
+
+    // Parsed column (index, name, raw bytes) or formatted error.
+    type Column<'a> = Result<(usize, &'a str, Option<&'a [u8]>), String>;
+
+    fn column<'a>(column: Result<RawColumn<'a, 'a>, DeserializationError>) -> Column<'a> {
+        column
+            .map(|c| (c.index, c.spec.name(), c.slice.map(|s| s.as_slice())))
+            .map_err(|err| err.to_string())
+    }
+
+    fn column_error<T>(
+        index: usize,
+        spec: &ColumnSpec,
+        err: impl std::error::Error + Send + Sync + 'static,
+    ) -> String {
+        mk_deser_err::<T>(
+            BuiltinDeserializationErrorKind::RawColumnDeserializationFailed {
+                column_index: index,
+                column_name: spec.name().to_owned(),
+                err: DeserializationError::new(err),
+            },
+        )
+        .to_string()
+    }
+
+    // Checks RawRowIterator and ColumnIterator on generated valid, truncated, and bad-length rows.
+    #[test]
+    fn test_raw_row_iterator_generated_rows() {
+        let mut random = Xorshift::default();
+        let specs =
+            ["a", "b", "c", "d", "e"].map(|n| spec(n, ColumnType::Native(NativeType::Blob)));
+        for i in 0..3000 {
+            let rows = 1 + random.below(4);
+            let cells = (0..rows * specs.len())
+                .map(|_| (random.below(4) != 0).then(|| random.bytes(20)))
+                .collect::<Vec<_>>();
+            // Byte offset where each cell starts, plus the total frame length.
+            let mut starts = vec![0];
+            for cell in &cells {
+                starts.push(starts.last().unwrap() + 4 + cell.as_ref().map_or(0, Vec::len));
+            }
+            let mut raw = serialize_cells(cells.iter().map(Option::as_ref)).to_vec();
+            assert_eq!(raw.len(), *starts.last().unwrap());
+
+            // Index of the injected malformed cell and its expected error, if any.
+            let malformed = match i % 3 {
+                0 => None,
+                1 => {
+                    let end = random.below(raw.len());
+                    raw.truncate(end);
+                    let cell = starts.iter().rposition(|&start| start <= end).unwrap();
+                    let left = end - starts[cell];
+                    let err = if left < 4 {
+                        std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()
+                    } else {
+                        LowLevelDeserializationError::TooFewBytesReceived {
+                            expected: cells[cell].as_ref().unwrap().len(),
+                            received: left - 4,
+                        }
+                    };
+                    Some((cell, err))
+                }
+                _ => {
+                    let cell = random.below(cells.len());
+                    let received = raw.len() - starts[cell] - 4;
+                    let expected = received + 1 + random.below(1000);
+                    raw[starts[cell]..][..4].copy_from_slice(&(expected as i32).to_be_bytes());
+                    let err =
+                        LowLevelDeserializationError::TooFewBytesReceived { expected, received };
+                    Some((cell, err))
+                }
+            };
+            let raw = Bytes::from(raw);
+
+            let whole = malformed.as_ref().map_or(cells.len(), |&(cell, _)| cell);
+            let value = |row: usize, index: usize| {
+                let cell = row * specs.len() + index;
+                Ok((index, specs[index].name(), cells[cell].as_deref()))
+            };
+            let mut iter = RawRowIterator::new(rows, &specs, FrameSlice::new(&raw));
+            for row in 0..rows {
+                let columns = iter.next().unwrap();
+                assert_eq!(iter.rows_remaining(), rows - row - 1);
+                let first = row * specs.len();
+                if first + specs.len() <= whole {
+                    let columns = columns.unwrap().map(column).collect::<Vec<_>>();
+                    let expected = (0..specs.len()).map(|c| value(row, c)).collect::<Vec<_>>();
+                    assert_eq!(columns, expected);
+                    continue;
+                }
+
+                // RawRowIterator stops at the malformed cell.
+                let bad = whole.saturating_sub(first);
+                let err = &malformed.as_ref().unwrap().1;
+                let expected = column_error::<RawRowIterator>(bad, &specs[bad], err.clone());
+                assert_eq!(columns.unwrap_err().to_string(), expected);
+
+                // The columns before it can still be read.
+                let mut rest = FrameSlice::new(&raw);
+                *rest.as_slice_mut() = &raw[starts[whole.min(first)]..];
+                let columns = ColumnIterator::new(&specs, rest).map(column);
+                let expected = (0..specs.len()).map(|c| {
+                    if c < bad {
+                        value(row, c)
+                    } else {
+                        Err(column_error::<ColumnIterator>(c, &specs[c], err.clone()))
+                    }
+                });
+                assert_eq!(columns.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
+            }
+            assert!(iter.next().is_none());
+        }
+    }
+
+    #[test]
+    fn test_trie_row_errors() {
+        let specs = ["a", "b"].map(|n| spec(n, ColumnType::Native(NativeType::Blob)));
+        let segment = TrieSegment {
+            segment_flags: 0,
+            segment_row_count: 2,
+            single_partition_key: None,
+            static_column_map: vec![],
+            regular_column_map: vec![],
+            live_trie_bytes: Bytes::from_static(CELL1),
+            row_order: None,
+        };
+        let layout = Arc::new(TrieLayoutDescriptor {
+            partitioner_id: 0,
+            partition_key_types: vec![],
+            clustering_components: vec![],
+            projection_slots: vec![],
+        });
+        let storage = TrieRowsStorage::new(layout, vec![segment]);
+
+        // The segment isn't a trie.
+        let msg = storage.ensure_decoded(&specs).unwrap_err();
+        let err = std::io::Error::new(std::io::ErrorKind::InvalidData, msg);
+        let expected = column_error::<RawRowIterator>(0, &specs[0], err);
+        let rows = RawRowIterator::new_trie(&specs, &storage);
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row.unwrap_err().to_string(), expected);
+        }
+
+        let cell = |start, len| TrieCellRef::Arena { start, len };
+        let decoded = |cells, cols_per_row| DecodedTrieIndex {
+            arena: Bytes::from_static(CELL2),
+            cells,
+            cols_per_row,
+            row_count: 1,
+        };
+        let read = |decoded: &DecodedTrieIndex| {
+            ColumnIterator::new_trie(&specs, &storage, decoded, 0)
+                .map(|c| column(c).map(|(i, name, v)| (i, name.to_owned(), v.map(<[u8]>::to_vec))))
+                .collect::<Vec<_>>()
+        };
+        let first = Ok((0, "a".to_owned(), Some(CELL2[1..3].to_vec())));
+
+        let whole = read(&decoded(vec![cell(1, 2), TrieCellRef::Null], 2));
+        assert_eq!(whole, [first.clone(), Ok((1, "b".to_owned(), None))]);
+
+        let err = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "TRIE_ROWS column index 1 out of bounds for layout (1 slots)",
+        );
+        let too_few_slots = read(&decoded(vec![cell(1, 2)], 1));
+        let expected = Err(column_error::<ColumnIterator>(1, &specs[1], err));
+        assert_eq!(too_few_slots, [first.clone(), expected]);
+
+        let err = std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "TRIE_ROWS decoded cell index out of bounds",
+        );
+        let too_few_cells = read(&decoded(vec![cell(1, 2)], 2));
+        let expected = Err(column_error::<ColumnIterator>(1, &specs[1], err));
+        assert_eq!(too_few_cells, [first, expected]);
+    }
 
     #[test]
     fn test_raw_row_iterator_basic_parse() {

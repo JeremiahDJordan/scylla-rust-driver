@@ -94,6 +94,51 @@ impl<'frame, 'metadata> ColumnIterator<'frame, 'metadata> {
     }
 }
 
+// Kept cold and out of line so row/column iterator `next` methods stay small enough to inline.
+#[cold]
+#[inline(never)]
+pub(super) fn mk_raw_column_err<T>(
+    column_index: usize,
+    spec: &ColumnSpec,
+    err: impl std::error::Error + Send + Sync + 'static,
+) -> DeserializationError {
+    mk_deser_err::<T>(
+        BuiltinDeserializationErrorKind::RawColumnDeserializationFailed {
+            column_index,
+            column_name: spec.name().to_owned(),
+            err: DeserializationError::new(err),
+        },
+    )
+}
+
+// Kept out of line so `ColumnIterator::next` stays small enough to inline.
+#[inline(never)]
+fn read_trie_cell<'frame>(
+    storage: &'frame TrieRowsStorage,
+    decoded: &'frame DecodedTrieIndex,
+    row_cell_offset: usize,
+    column_index: usize,
+) -> Result<Option<FrameSlice<'frame>>, std::io::Error> {
+    if column_index >= decoded.cols_per_row {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "TRIE_ROWS column index {column_index} out of bounds for layout ({} slots)",
+                decoded.cols_per_row
+            ),
+        ));
+    }
+    let Some(cell_ref) = decoded.cells.get(row_cell_offset + column_index).copied() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "TRIE_ROWS decoded cell index out of bounds",
+        ));
+    };
+    Ok(storage
+        .resolve_cell_with_backing(decoded, cell_ref)
+        .map(|(backing, sub)| FrameSlice::new_subslice(backing, sub)))
+}
+
 impl<'frame, 'metadata> Iterator for ColumnIterator<'frame, 'metadata> {
     type Item = Result<RawColumn<'frame, 'metadata>, DeserializationError>;
 
@@ -104,68 +149,22 @@ impl<'frame, 'metadata> Iterator for ColumnIterator<'frame, 'metadata> {
             .index
             .next()
             .expect("RangeFrom<usize> iterator exhausted: this indicates usize overflow (more than usize::MAX columns), which should be impossible in practice");
-        match &mut self.source {
-            ColumnIteratorSource::Frame(slice) => Some(
-                slice
-                    .read_cql_bytes()
-                    .map(|slice| RawColumn {
-                        index: column_index,
-                        spec,
-                        slice,
-                    })
-                    .map_err(|err| {
-                        mk_deser_err::<Self>(
-                            BuiltinDeserializationErrorKind::RawColumnDeserializationFailed {
-                                column_index,
-                                column_name: spec.name().to_owned(),
-                                err: DeserializationError::new(err),
-                            },
-                        )
-                    }),
-            ),
+        let slice = match &mut self.source {
+            ColumnIteratorSource::Frame(slice) => slice
+                .read_cql_bytes()
+                .map_err(|err| mk_raw_column_err::<Self>(column_index, spec, err)),
             ColumnIteratorSource::Trie {
                 storage,
                 decoded,
                 row_cell_offset,
-            } => {
-                if column_index >= decoded.cols_per_row {
-                    return Some(Err(mk_deser_err::<Self>(
-                        BuiltinDeserializationErrorKind::RawColumnDeserializationFailed {
-                            column_index,
-                            column_name: spec.name().to_owned(),
-                            err: DeserializationError::new(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                format!(
-                                    "TRIE_ROWS column index {column_index} out of bounds for layout ({} slots)",
-                                    decoded.cols_per_row
-                                ),
-                            )),
-                        },
-                    )));
-                }
-                let Some(cell_ref) = decoded.cells.get(*row_cell_offset + column_index).copied()
-                else {
-                    return Some(Err(mk_deser_err::<Self>(
-                        BuiltinDeserializationErrorKind::RawColumnDeserializationFailed {
-                            column_index,
-                            column_name: spec.name().to_owned(),
-                            err: DeserializationError::new(std::io::Error::new(
-                                std::io::ErrorKind::UnexpectedEof,
-                                "TRIE_ROWS decoded cell index out of bounds",
-                            )),
-                        },
-                    )));
-                };
-                let slice = storage
-                    .resolve_cell_with_backing(decoded, cell_ref)
-                    .map(|(backing, sub)| FrameSlice::new_subslice(backing, sub));
-                Some(Ok(RawColumn {
-                    index: column_index,
-                    spec,
-                    slice,
-                }))
-            }
-        }
+            } => read_trie_cell(storage, decoded, *row_cell_offset, column_index)
+                .map_err(|err| mk_raw_column_err::<Self>(column_index, spec, err)),
+        };
+        Some(slice.map(|slice| RawColumn {
+            index: column_index,
+            spec,
+            slice,
+        }))
     }
 
     #[inline]
