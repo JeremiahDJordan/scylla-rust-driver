@@ -336,6 +336,7 @@ mod tests {
     use crate::errors::BrokenConnectionErrorKind;
     use crate::frame::request::options::Options;
     use crate::frame::response::ResponseOpcode;
+    use crate::frame::segment::ResponseBody;
     use crate::frame::{FrameParams, SerializedRequest};
     use crate::test_utils::setup_tracing;
     use bytes::Bytes;
@@ -345,7 +346,7 @@ mod tests {
         TaskResponse {
             params: FrameParams::default(),
             opcode: ResponseOpcode::Result,
-            body,
+            body: ResponseBody::Bytes(body),
         }
     }
 
@@ -386,7 +387,8 @@ mod tests {
             assert!(streams.complete(id, task_response(id_body(id))));
         }
         for (id, response) in (0..).zip(responses) {
-            assert_eq!(response.await.unwrap().body, id_body(id));
+            let body = response.await.unwrap().body.into_bytes().unwrap();
+            assert_eq!(body, id_body(id));
         }
 
         // All stream ids were released.
