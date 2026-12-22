@@ -170,6 +170,7 @@ pub fn read_string_list(buf: &mut &[u8]) -> Result<Vec<String>, LowLevelDeserial
     Ok(v)
 }
 
+#[inline]
 pub(crate) fn read_raw_bytes<'a>(
     count: usize,
     buf: &mut &'a [u8],
@@ -192,6 +193,7 @@ pub fn read_short_bytes<'a>(buf: &mut &'a [u8]) -> Result<&'a [u8], LowLevelDese
 }
 
 /// Reads `N` bytes, advancing the buffer past them.
+#[inline]
 fn read_array<const N: usize>(buf: &mut &[u8]) -> Result<[u8; N], std::io::Error> {
     let (bytes, rest) = buf
         .split_first_chunk()
@@ -205,6 +207,7 @@ pub(crate) fn read_byte(buf: &mut &[u8]) -> Result<u8, std::io::Error> {
     Ok(byte)
 }
 
+#[inline]
 pub fn read_int(buf: &mut &[u8]) -> Result<i32, std::io::Error> {
     read_array(buf).map(i32::from_be_bytes)
 }
@@ -217,6 +220,7 @@ pub fn read_int_length(buf: &mut &[u8]) -> Result<usize, LowLevelDeserialization
 }
 
 // https://github.com/apache/cassandra/blob/trunk/doc/native_protocol_v4.spec#L208
+#[inline]
 pub fn read_bytes_opt<'a>(
     buf: &mut &'a [u8],
 ) -> Result<Option<&'a [u8]>, LowLevelDeserializationError> {
