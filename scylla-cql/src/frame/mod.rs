@@ -374,6 +374,29 @@ fn lz4_compress_append(
     out.truncate(start + len);
 }
 
+/// Maximum expansion ratio of an LZ4 block.
+const LZ4_MAX_RATIO: usize = 255;
+
+/// Decompresses an LZ4 block of at most `uncomp_len` bytes.
+///
+/// Uses an unzeroed allocation plus explicit zero-fill instead of
+/// `lz4_flex::decompress` because for allocations over 32 KiB, jemalloc returns
+/// zeroed-allocation pages to the OS, causing page faults when decompressing
+/// into them. Because the buffer is zeroed eagerly, its size is capped at the
+/// maximum output `block` can produce regardless of `uncomp_len`.
+#[expect(clippy::slow_vector_initialization)]
+pub(crate) fn lz4_decompress(
+    block: &[u8],
+    uncomp_len: usize,
+) -> Result<Vec<u8>, lz4_flex::block::DecompressError> {
+    let max_len = uncomp_len.min(block.len().saturating_mul(LZ4_MAX_RATIO));
+    let mut out = Vec::with_capacity(max_len);
+    out.resize(max_len, 0);
+    let len = lz4_flex::block::decompress_into(block, &mut out)?;
+    out.truncate(len);
+    Ok(out)
+}
+
 /// Compresses the request body using the specified compression algorithm,
 /// appending the compressed data to the provided output buffer.
 pub fn compress_append(
@@ -417,7 +440,7 @@ pub fn decompress(
                 ))
             })?;
             let uncomp_len = u32::from_be_bytes(*uncomp_len) as usize;
-            let uncomp_body = lz4_flex::decompress(comp_body, uncomp_len)
+            let uncomp_body = lz4_decompress(comp_body, uncomp_len)
                 .map_err(|err| FrameBodyExtensionsParseError::Lz4DecompressError(Arc::new(err)))?;
             Ok(uncomp_body)
         }
@@ -517,6 +540,26 @@ mod test {
         let result = decompress(&comp_body[..], compression).unwrap();
         assert_eq!(32, comp_body.len());
         assert_eq!(uncomp_body.as_bytes(), result);
+    }
+
+    #[test]
+    fn test_lz4_decompress_with_wrong_length() {
+        for body in [vec![b'x'; 100_000], b"Hello, World!".repeat(10), vec![]] {
+            let block = lz4_flex::compress(&body);
+            for len in [
+                body.len(),
+                body.len() + 1,
+                2 * body.len(),
+                u32::MAX as usize,
+            ] {
+                let decompressed = lz4_decompress(&block, len).unwrap();
+                assert_eq!(decompressed, body);
+                assert!(decompressed.capacity() <= LZ4_MAX_RATIO * block.len());
+            }
+            if let Some(len) = body.len().checked_sub(1) {
+                lz4_decompress(&block, len).unwrap_err();
+            }
+        }
     }
 
     #[test]

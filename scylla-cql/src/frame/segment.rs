@@ -16,7 +16,8 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use super::frame_errors::FrameHeaderParseError;
 use super::response::ResponseOpcode;
 use super::{
-    FrameParams, HEADER_SIZE as ENVELOPE_HEADER_SIZE, VOID_RESULT_BODY, parse_envelope_header,
+    FrameParams, HEADER_SIZE as ENVELOPE_HEADER_SIZE, VOID_RESULT_BODY, lz4_decompress,
+    parse_envelope_header,
 };
 
 /// The largest payload of a segment.
@@ -292,7 +293,7 @@ pub async fn read_segment(
     let payload = if uncompressed_len == 0 {
         raw
     } else {
-        lz4_flex::block::decompress(&raw, uncompressed_len)
+        lz4_decompress(&raw, uncompressed_len)
             .map_err(|err| FrameHeaderParseError::SegmentDecompressError(err.to_string()))?
     };
     Ok(SegmentPayload {
