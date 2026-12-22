@@ -250,11 +250,28 @@ impl SegmentPayload {
         }
     }
 
-    /// Returns the envelope header if this is a compressed self-contained segment
-    /// containing a single envelope whose header is readable from the leading LZ4
-    /// literals.
-    fn single_envelope_header(&self) -> Option<[u8; ENVELOPE_HEADER_SIZE]> {
-        let uncompressed_len = self.uncompressed_len.filter(|_| self.self_contained)?;
+    /// Appends the payload to `out`, decompressing it if needed.
+    fn append_to(&self, out: &mut BytesMut) -> Result<(), DecompressError> {
+        let Some(len) = self.uncompressed_len else {
+            out.extend_from_slice(&self.payload);
+            return Ok(());
+        };
+        let start = out.len();
+        out.resize(start + len, 0);
+        let result = lz4_flex::block::decompress_into(&self.payload, &mut out[start..]);
+        out.truncate(start + result.as_ref().unwrap_or(&0));
+        result.map(|_| ())
+    }
+
+    /// Returns the header of the first envelope in the payload, if available without
+    /// decompressing the segment.
+    ///
+    /// Returns `None` if the payload is shorter than a header or if an LZ4 block's
+    /// leading literal run does not cover the full header.
+    fn first_envelope_header(&self) -> Option<[u8; ENVELOPE_HEADER_SIZE]> {
+        if self.uncompressed_len.is_none() {
+            return self.payload.first_chunk().copied();
+        }
         let (token, mut block) = self.payload.split_first()?;
         let literals = usize::from(token >> 4);
         if literals == 15 {
@@ -264,9 +281,17 @@ impl SegmentPayload {
         } else if literals < ENVELOPE_HEADER_SIZE {
             return None;
         }
-        let header = block.first_chunk::<ENVELOPE_HEADER_SIZE>()?;
+        block.first_chunk().copied()
+    }
+
+    /// Returns the envelope header if this is a compressed self-contained segment
+    /// containing a single envelope whose header is readable from the leading LZ4
+    /// literals.
+    fn single_envelope_header(&self) -> Option<[u8; ENVELOPE_HEADER_SIZE]> {
+        let uncompressed_len = self.uncompressed_len.filter(|_| self.self_contained)?;
+        let header = self.first_envelope_header()?;
         let body_len = u32::from_be_bytes(*header.last_chunk()?) as usize;
-        (ENVELOPE_HEADER_SIZE + body_len == uncompressed_len).then_some(*header)
+        (ENVELOPE_HEADER_SIZE + body_len == uncompressed_len).then_some(header)
     }
 }
 
@@ -415,15 +440,16 @@ impl EnvelopeAssembler {
             }
             self.payload = decompress(segment)?;
         } else {
-            let payload = decompress(segment)?;
             // A part of a single large envelope.
             if self.partial.is_empty()
-                && let Some(header) = payload.first_chunk::<ENVELOPE_HEADER_SIZE>()
+                && let Some(header) = segment.first_envelope_header()
             {
-                let (_, _, length) = parse_envelope_header(*header)?;
+                let (_, _, length) = parse_envelope_header(header)?;
                 self.partial = BytesMut::with_capacity(ENVELOPE_HEADER_SIZE + length);
             }
-            self.partial.extend_from_slice(&payload);
+            segment
+                .append_to(&mut self.partial)
+                .map_err(|err| FrameHeaderParseError::SegmentDecompressError(err.to_string()))?;
         }
         Ok(())
     }
@@ -676,6 +702,40 @@ mod tests {
             assert_eq!(&body.into_bytes().unwrap()[..], &envelope(0, 5000)[9..]);
             assert_eq!(assembler.next_envelope().unwrap().is_none(), single);
         }
+    }
+
+    #[tokio::test]
+    async fn compressed_part_with_wrong_length_is_rejected() {
+        let mut encoder = SegmentEncoder::new(true);
+        let mut wire = Vec::new();
+        encoder.push_envelope(&envelope(1, 300_000), &mut wire);
+        let mut start = 0;
+        for part in 0..3 {
+            // Make the uncompressed length in the segment's header one byte too short.
+            let header = u64::from_le_bytes(*wire[start..].first_chunk().unwrap());
+            let contents = (header & ((1 << 40) - 1)) - (1 << 17);
+            let mut bad = wire.clone();
+            let bad_header = contents | (crc24(contents, 5) as u64) << 40;
+            put_uint_le(&mut bad[start..], bad_header, LZ4_HEADER_SIZE);
+
+            let (mut reader, mut buf) = (&bad[..], BytesMut::new());
+            let mut assembler = EnvelopeAssembler::default();
+            for i in 0..=part {
+                let segment = read_segment(&mut reader, &mut buf, true).await.unwrap();
+                let result = assembler.push(segment);
+                if i < part {
+                    result.unwrap();
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(FrameHeaderParseError::SegmentDecompressError(_))
+                    ));
+                }
+                assert!(assembler.next_envelope().unwrap().is_none());
+            }
+            start += LZ4_HEADER_SIZE + (header as usize & MAX_PAYLOAD_SIZE) + TRAILER_SIZE;
+        }
+        assert_eq!(start, wire.len());
     }
 
     #[tokio::test]
