@@ -20,6 +20,7 @@ use crate::value::{
     CqlTimeuuid, CqlValue, CqlVarint, CqlVarintBorrowed,
 };
 
+use super::super::tests::Xorshift;
 use super::{
     BuiltinDeserializationError, BuiltinDeserializationErrorKind, BuiltinTypeCheckError,
     BuiltinTypeCheckErrorKind, DeserializeValue, ListlikeIterator, MapDeserializationErrorKind,
@@ -1604,6 +1605,83 @@ fn test_native_errors() {
             ColumnType::Native(NativeType::Text),
             BuiltinDeserializationErrorKind::InvalidUtf8(_)
         );
+    }
+}
+
+/// Generated text is accepted, or refused with the same error, as by checks of the whole value
+/// for ASCII or UTF-8 alone.
+#[test]
+fn test_generated_text() {
+    fn check<'a, T>(typ: &'a ColumnType<'a>, bytes: &'a Bytes, text: &[u8])
+    where
+        T: DeserializeValue<'a, 'a> + AsRef<str> + Debug,
+    {
+        let expected = if matches!(typ, ColumnType::Native(Ascii)) && !text.is_ascii() {
+            Err(BuiltinDeserializationErrorKind::ExpectedAscii)
+        } else {
+            std::str::from_utf8(text).map_err(BuiltinDeserializationErrorKind::InvalidUtf8)
+        };
+        match (deserialize::<T>(typ, bytes), expected) {
+            (Ok(value), Ok(expected)) => assert_eq!(value.as_ref(), expected),
+            (Err(TestDeserializeError::Deserialization(err)), Err(kind)) => {
+                assert_eq!(err.to_string(), mk_deser_err::<T>(typ, kind).to_string())
+            }
+            (value, expected) => panic!("{value:?} instead of {expected:?}"),
+        }
+    }
+
+    let mut random = Xorshift::default();
+    let (mut valid, mut invalid) = (0, 0);
+    for _ in 0..5000 {
+        // ASCII, with other characters or bytes in some of the values.
+        let mut text = Vec::new();
+        let other = random.below(4);
+        for _ in 0..random.below(100) {
+            match random.below(30) {
+                0 if other == 1 => text.extend("é\u{20ac}\u{1f600}".as_bytes()),
+                0 if other == 2 => text.push(random.below(256) as u8),
+                _ => text.push(random.below(128) as u8),
+            }
+        }
+        if other == 3 {
+            // Cuts a character in some of the values.
+            text.extend("\u{1f600}".as_bytes());
+            text.truncate(text.len() - random.below(5));
+        }
+        match std::str::from_utf8(&text) {
+            Ok(_) => valid += 1,
+            Err(_) => invalid += 1,
+        }
+
+        let bytes = make_bytes(&text);
+        for typ in [Ascii, Text].map(ColumnType::Native) {
+            check::<&str>(&typ, &bytes, &text);
+            check::<String>(&typ, &bytes, &text);
+
+            let dynamic = deserialize::<CqlValue>(&typ, &bytes).ok();
+            let string = deserialize::<String>(&typ, &bytes).ok();
+            let expected = match typ {
+                ColumnType::Native(Ascii) => string.map(CqlValue::Ascii),
+                _ => string.map(CqlValue::Text),
+            };
+            assert_eq!(dynamic, expected);
+        }
+    }
+    assert!(
+        valid > 1000 && invalid > 500,
+        "{valid} valid, {invalid} not"
+    );
+
+    let null = Bytes::copy_from_slice(&(-1i32).to_be_bytes());
+    for typ in [Ascii, Text].map(ColumnType::Native) {
+        assert_deser_error!(
+            &null,
+            &str,
+            typ.clone(),
+            BuiltinDeserializationErrorKind::ExpectedNonNull
+        );
+        assert_eq!(deserialize::<Option<&str>>(&typ, &null).unwrap(), None);
+        assert_eq!(deserialize::<Option<CqlValue>>(&typ, &null).unwrap(), None);
     }
 }
 
