@@ -77,6 +77,9 @@ struct Lz4Encoder {
     payload: Vec<u8>,
 }
 
+/// Maximum buffer capacity retained in `Lz4Encoder::payload` between segments.
+const KEPT_PAYLOAD_CAPACITY: usize = 64 * 1024;
+
 impl Lz4Encoder {
     fn table<'a>(
         small: &'a mut CompressTable,
@@ -142,6 +145,7 @@ impl SegmentEncoder {
                     let table = Lz4Encoder::table(small_table, large_table, payload.len());
                     Self::write_lz4(table, payload, true, out);
                     payload.clear();
+                    payload.shrink_to(KEPT_PAYLOAD_CAPACITY);
                 }
             }
             None => {
@@ -728,6 +732,18 @@ mod tests {
             assert_eq!(&body.into_bytes().unwrap()[..], &envelope(0, 5000)[9..]);
             assert_eq!(assembler.next_envelope().unwrap().is_none(), single);
         }
+    }
+
+    #[test]
+    fn encoder_does_not_keep_memory_of_large_payload() {
+        let mut encoder = SegmentEncoder::new(true);
+        let mut wire = Vec::new();
+        for i in 0..5 {
+            encoder.push_envelope(&envelope(i, 20_000), &mut wire);
+        }
+        encoder.finish(&mut wire);
+        let capacity = encoder.lz4.unwrap().payload.capacity();
+        assert!(capacity <= KEPT_PAYLOAD_CAPACITY, "{capacity}");
     }
 
     // Retaining one segment's payload must not pin memory from neighboring segments.
