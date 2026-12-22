@@ -13,7 +13,9 @@ use crate::errors::{
     UseKeyspaceError,
 };
 use crate::frame::ProtocolVersion;
-use crate::frame::frame_errors::{CqlRequestSerializationError, CqlResponseParseError};
+use crate::frame::frame_errors::{
+    CqlRequestSerializationError, CqlResponseParseError, FrameHeaderParseError,
+};
 use crate::frame::protocol_features::ProtocolFeatures;
 use crate::frame::request::CqlRequestKind;
 use crate::frame::request::options::{self, Options};
@@ -22,7 +24,9 @@ use crate::frame::response::authenticate::Authenticate;
 use crate::frame::response::result::{ResultMetadata, TableSpec};
 use crate::frame::response::{self, error};
 use crate::frame::response::{Error, Response};
-use crate::frame::segment::{self, EnvelopeAssembler, SegmentEncoder};
+use crate::frame::segment::{
+    self, EnvelopeAssembler, ResponseBody, ResponseEnvelope, SegmentEncoder,
+};
 use crate::frame::types::SerialConsistency;
 use crate::frame::{
     self, FrameParams, SerializedRequest,
@@ -43,7 +47,7 @@ use crate::statement::batch::{Batch, BatchStatement};
 use crate::statement::prepared::{PreparedStatement, RawPreparedStatement};
 use crate::statement::unprepared::Statement;
 use crate::statement::{Consistency, PageSize};
-use bytes::Bytes;
+use bytes::BytesMut;
 use futures::FutureExt;
 use futures::future::{BoxFuture, RemoteHandle};
 use futures::stream::{FuturesUnordered, TryStreamExt};
@@ -243,7 +247,7 @@ pub(crate) struct ConnectionFeatures {
 struct TaskResponse {
     params: FrameParams,
     opcode: ResponseOpcode,
-    body: Bytes,
+    body: ResponseBody,
 }
 
 const DEFAULT_DRIVER_NAME: &str = "ScyllaDB Rust Driver";
@@ -573,6 +577,52 @@ struct CachedMetadataParameters<'statement> {
     cached_metadata: Option<&'statement Arc<ResultMetadata<'static>>>,
     skip_metadata: bool,
     result_metadata_id: Option<&'statement [u8]>,
+}
+
+/// Reads responses from a connection.
+enum ResponseReader<R> {
+    /// Protocol v4, and v5 until the handshake completes.
+    Envelopes(BufReader<R>),
+    /// Protocol v5 segments.
+    Segments {
+        reader: R,
+        lz4: bool,
+        /// Bytes read past the last segment.
+        read_ahead: BytesMut,
+        assembler: EnvelopeAssembler,
+    },
+}
+
+impl<R: AsyncRead + Unpin> ResponseReader<R> {
+    /// Switches to segment framing, preserving any bytes buffered in `reader`.
+    fn segments(reader: BufReader<R>, lz4: bool) -> Self {
+        Self::Segments {
+            lz4,
+            read_ahead: BytesMut::from(reader.buffer()),
+            reader: reader.into_inner(),
+            assembler: EnvelopeAssembler::default(),
+        }
+    }
+
+    async fn next(&mut self) -> Result<ResponseEnvelope, FrameHeaderParseError> {
+        match self {
+            Self::Envelopes(reader) => {
+                let (params, opcode, body) = frame::read_response_frame(reader).await?;
+                Ok((params, opcode, ResponseBody::Bytes(body)))
+            }
+            Self::Segments {
+                reader,
+                lz4,
+                read_ahead,
+                assembler,
+            } => loop {
+                if let Some(envelope) = assembler.next_envelope()? {
+                    return Ok(envelope);
+                }
+                assembler.push(segment::read_segment(reader, read_ahead, *lz4).await?)?;
+            },
+        }
+    }
 }
 
 impl Connection {
@@ -1607,7 +1657,7 @@ impl Connection {
         let body_with_ext = frame::parse_response_body_extensions(
             task_response.params.flags,
             compression,
-            task_response.body,
+            task_response.body.into_bytes()?,
         )?;
 
         for warn_description in &body_with_ext.warnings {
@@ -1796,55 +1846,35 @@ impl Connection {
     }
 
     async fn reader(
-        mut read_half: impl AsyncRead + Unpin,
+        read_half: BufReader<impl AsyncRead + Unpin>,
         router_handle: &RouterHandle,
         event_sender: Option<mpsc::Sender<Event>>,
         compression: Option<Compression>,
     ) -> Result<(), BrokenConnectionError> {
         let streams = &router_handle.streams;
-        // Set once protocol v5 framing starts: whether segments use LZ4, and the
-        // envelopes taken out of the segments.
-        let mut segments: Option<(bool, EnvelopeAssembler)> = None;
+        let mut reader = ResponseReader::Envelopes(read_half);
         loop {
-            let (mut params, opcode, body) = match &mut segments {
-                None => {
-                    let envelope = frame::read_response_frame(&mut read_half)
-                        .await
-                        .map_err(BrokenConnectionErrorKind::FrameHeaderParseError)?;
-                    let (params, opcode, _) = &envelope;
-                    // The server frames everything after its response to a v5 STARTUP.
-                    if params.version & 0x7F >= ProtocolVersion::V5.as_u8()
-                        && matches!(opcode, ResponseOpcode::Ready | ResponseOpcode::Authenticate)
-                    {
-                        let lz4 = router_handle.segments_lz4.load(AtomicOrdering::Acquire);
-                        let framing = if lz4 {
-                            Framing::SEGMENTS_LZ4
-                        } else {
-                            Framing::SEGMENTS
-                        };
-                        router_handle
-                            .framing
-                            .store(framing, AtomicOrdering::Release);
-                        segments = Some((lz4, EnvelopeAssembler::default()));
-                    }
-                    envelope
-                }
-                Some((lz4, assembler)) => match assembler
-                    .next_envelope()
-                    .map_err(BrokenConnectionErrorKind::FrameHeaderParseError)?
-                {
-                    Some(envelope) => envelope,
-                    None => {
-                        let segment = segment::read_segment(&mut read_half, *lz4)
-                            .await
-                            .map_err(BrokenConnectionErrorKind::FrameHeaderParseError)?;
-                        assembler
-                            .push(segment)
-                            .map_err(BrokenConnectionErrorKind::FrameHeaderParseError)?;
-                        continue;
-                    }
-                },
-            };
+            let (mut params, opcode, body) = reader
+                .next()
+                .await
+                .map_err(BrokenConnectionErrorKind::FrameHeaderParseError)?;
+
+            // The server frames everything after its response to a v5 STARTUP.
+            if params.version & 0x7F >= ProtocolVersion::V5.as_u8()
+                && matches!(opcode, ResponseOpcode::Ready | ResponseOpcode::Authenticate)
+                && let ResponseReader::Envelopes(read_half) = reader
+            {
+                let lz4 = router_handle.segments_lz4.load(AtomicOrdering::Acquire);
+                let framing = if lz4 {
+                    Framing::SEGMENTS_LZ4
+                } else {
+                    Framing::SEGMENTS
+                };
+                router_handle
+                    .framing
+                    .store(framing, AtomicOrdering::Release);
+                reader = ResponseReader::segments(read_half, lz4);
+            }
 
             // v5 compresses segments; the envelope's compression flag is ignored.
             if params.version & 0x7F >= ProtocolVersion::V5.as_u8() {
@@ -2773,7 +2803,7 @@ mod tests {
     };
     use std::assert_matches;
 
-    use bytes::Bytes;
+    use bytes::{Bytes, BytesMut};
     use tokio::select;
     use tokio::sync::mpsc;
     use tokio::task::JoinHandle;
@@ -4233,12 +4263,13 @@ mod tests {
             }
         }
         let mut encoder = SegmentEncoder::new(false);
+        let mut buf = BytesMut::new();
         let mut payload = Vec::new();
         loop {
-            let Ok(segment) = read_segment(&mut reader, false).await else {
+            let Ok(segment) = read_segment(&mut reader, &mut buf, false).await else {
                 return;
             };
-            payload.extend_from_slice(&segment.payload);
+            payload.extend_from_slice(&segment.into_bytes().unwrap());
             let mut out = Vec::new();
             while payload.len() >= 9 {
                 let len = u32::from_be_bytes(payload[5..9].try_into().unwrap()) as usize;
