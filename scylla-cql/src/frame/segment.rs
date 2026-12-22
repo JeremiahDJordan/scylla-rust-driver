@@ -245,12 +245,27 @@ pub struct SegmentPayload {
     pub self_contained: bool,
 }
 
+/// Verifies that an LZ4 segment decompressed to the exact length declared in its
+/// header. `decompress_into` already fails when the output exceeds `len`, so a
+/// mismatch here means the block produced fewer bytes than declared.
+fn check_decompressed_len(decompressed: usize, len: usize) -> Result<(), DecompressError> {
+    if decompressed == len {
+        Ok(())
+    } else {
+        Err(DecompressError::ExpectedAnotherByte)
+    }
+}
+
 impl SegmentPayload {
     /// Returns the payload bytes, decompressing them if needed.
     pub fn into_bytes(self) -> Result<Bytes, DecompressError> {
         match self.uncompressed_len {
             None => Ok(self.payload),
-            Some(len) => Ok(lz4_decompress(&self.payload, len)?.into()),
+            Some(len) => {
+                let payload = lz4_decompress(&self.payload, len)?;
+                check_decompressed_len(payload.len(), len)?;
+                Ok(payload.into())
+            }
         }
     }
 
@@ -262,9 +277,12 @@ impl SegmentPayload {
         };
         let start = out.len();
         out.resize(start + len, 0);
-        let result = lz4_flex::block::decompress_into(&self.payload, &mut out[start..]);
-        out.truncate(start + result.as_ref().unwrap_or(&0));
-        result.map(|_| ())
+        let result = lz4_flex::block::decompress_into(&self.payload, &mut out[start..])
+            .and_then(|decompressed| check_decompressed_len(decompressed, len));
+        if result.is_err() {
+            out.truncate(start);
+        }
+        result
     }
 
     /// Returns the header of the first envelope in the payload, if available without
@@ -857,6 +875,60 @@ mod tests {
         }
     }
 
+    /// Adjusts the uncompressed length in the leading LZ4 segment header of `wire` by `by` and updates its CRC24.
+    fn change_uncompressed_len(wire: &mut [u8], by: i64) {
+        let header = u64::from_le_bytes(*wire.first_chunk().unwrap());
+        let contents = (header & ((1 << 40) - 1)).wrapping_add_signed(by << 17);
+        let header = contents | (crc24(contents, 5) as u64) << 40;
+        put_uint_le(wire, header, LZ4_HEADER_SIZE);
+    }
+
+    #[tokio::test]
+    async fn compressed_payload_shorter_than_its_length_is_rejected() {
+        let e = envelope(1, 1000);
+        let cut = &e[..e.len() - 1];
+        let read = async |payloads: &[(&[u8], bool)]| {
+            let mut encoder = SegmentEncoder::new(true);
+            let mut wire = Vec::new();
+            let mut last = 0;
+            for &(payload, self_contained) in payloads {
+                last = wire.len();
+                encoder.write_segment(payload, self_contained, &mut wire);
+            }
+            change_uncompressed_len(&mut wire[last..], 1);
+            let mut reader = &wire[..];
+            let mut assembler = EnvelopeAssembler::default();
+            for _ in 1..payloads.len() {
+                assembler.read_segment(&mut reader, true).await.unwrap();
+            }
+            let result = assembler.read_segment(&mut reader, true).await;
+            (result, assembler.next_envelope().unwrap())
+        };
+
+        // A single-envelope segment defers decompression to the receiver.
+        let (result, envelope) = read(&[(cut, true)]).await;
+        result.unwrap();
+        let (_, _, body) = envelope.unwrap();
+        assert!(matches!(
+            body.into_bytes(),
+            Err(FrameBodyExtensionsParseError::Lz4DecompressError(_))
+        ));
+
+        // Multi-envelope segments and split-envelope parts decompress eagerly in the reader.
+        let two = [&e[..], cut].concat();
+        for payloads in [
+            &[(&two[..], true)][..],
+            &[(&e[..500], false), (&cut[500..], false)],
+        ] {
+            let (result, envelope) = read(payloads).await;
+            assert!(matches!(
+                result,
+                Err(FrameHeaderParseError::SegmentDecompressError(_))
+            ));
+            assert!(envelope.is_none());
+        }
+    }
+
     #[tokio::test]
     async fn compressed_part_with_wrong_length_is_rejected() {
         let mut encoder = SegmentEncoder::new(true);
@@ -864,12 +936,9 @@ mod tests {
         encoder.push_envelope(&envelope(1, 300_000), &mut wire);
         let mut start = 0;
         for part in 0..3 {
-            // Make the uncompressed length in the segment's header one byte too short.
             let header = u64::from_le_bytes(*wire[start..].first_chunk().unwrap());
-            let contents = (header & ((1 << 40) - 1)) - (1 << 17);
             let mut bad = wire.clone();
-            let bad_header = contents | (crc24(contents, 5) as u64) << 40;
-            put_uint_le(&mut bad[start..], bad_header, LZ4_HEADER_SIZE);
+            change_uncompressed_len(&mut bad[start..], -1);
 
             let mut reader = &bad[..];
             let mut assembler = EnvelopeAssembler::default();
