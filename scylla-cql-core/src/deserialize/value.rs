@@ -511,25 +511,31 @@ macro_rules! impl_string_type {
     }
 }
 
-fn check_ascii<T>(typ: &ColumnType, s: &[u8]) -> Result<(), DeserializationError> {
-    if matches!(typ, ColumnType::Native(NativeType::Ascii)) && !s.is_ascii() {
+#[inline]
+fn ensure_valid_text<'frame, T>(
+    typ: &ColumnType,
+    s: &'frame [u8],
+) -> Result<&'frame str, DeserializationError> {
+    // Fast path for ASCII, which is much cheaper to validate than general UTF-8.
+    if s.is_ascii() {
+        // SAFETY: `s.is_ascii()` guarantees all bytes are valid ASCII, and ASCII is valid UTF-8.
+        return Ok(unsafe { std::str::from_utf8_unchecked(s) });
+    }
+    if matches!(typ, ColumnType::Native(NativeType::Ascii)) {
         return Err(mk_deser_err::<T>(
             typ,
             BuiltinDeserializationErrorKind::ExpectedAscii,
         ));
     }
-    Ok(())
+    std::str::from_utf8(s)
+        .map_err(|err| mk_deser_err::<T>(typ, BuiltinDeserializationErrorKind::InvalidUtf8(err)))
 }
 
 impl_string_type!(
     &'a str,
     |typ: &'metadata ColumnType<'metadata>, v: Option<FrameSlice<'frame>>| {
         let val = ensure_not_null_slice::<Self>(typ, v)?;
-        check_ascii::<&str>(typ, val)?;
-        let s = std::str::from_utf8(val).map_err(|err| {
-            mk_deser_err::<Self>(typ, BuiltinDeserializationErrorKind::InvalidUtf8(err))
-        })?;
-        Ok(s)
+        ensure_valid_text::<Self>(typ, val)
     },
     'a
 );
@@ -537,11 +543,7 @@ impl_string_type!(
     String,
     |typ: &'metadata ColumnType<'metadata>, v: Option<FrameSlice<'frame>>| {
         let val = ensure_not_null_slice::<Self>(typ, v)?;
-        check_ascii::<String>(typ, val)?;
-        let s = std::str::from_utf8(val).map_err(|err| {
-            mk_deser_err::<Self>(typ, BuiltinDeserializationErrorKind::InvalidUtf8(err))
-        })?;
-        Ok(s.to_string())
+        ensure_valid_text::<Self>(typ, val).map(str::to_string)
     }
 );
 
