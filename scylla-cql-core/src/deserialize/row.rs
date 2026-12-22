@@ -61,7 +61,8 @@ impl<'frame, 'metadata> ColumnIterator<'frame, 'metadata> {
     /// - `specs` - information about columns of the response,
     /// - `rows` - the rows of the response,
     /// - `row` - the index of the row, less than `rows.row_count()`.
-    #[inline]
+    // Not inlined, because it would keep the `next` of the iterators over rows from being inlined.
+    #[inline(never)]
     pub fn new_trie(
         specs: &'metadata [ColumnSpec<'metadata>],
         rows: &'frame TrieRowsStorage,
@@ -91,6 +92,35 @@ impl<'frame, 'metadata> ColumnIterator<'frame, 'metadata> {
     }
 }
 
+/// Makes the error for a column whose bytes can't be read from the row.
+// Not inlined, because it would keep the iterators' `next` from being inlined.
+#[cold]
+#[inline(never)]
+pub(super) fn mk_raw_column_err<T>(
+    column_index: usize,
+    spec: &ColumnSpec,
+    err: impl std::error::Error + Send + Sync + 'static,
+) -> DeserializationError {
+    mk_deser_err::<T>(
+        BuiltinDeserializationErrorKind::RawColumnDeserializationFailed {
+            column_index,
+            column_name: spec.name().to_owned(),
+            err: DeserializationError::new(err),
+        },
+    )
+}
+
+/// Reads a column of a row of a `TRIE_ROWS` response.
+// Not inlined, for the same reason as `mk_raw_column_err`.
+#[inline(never)]
+fn read_trie_column<'frame>(
+    row: TrieRow<'frame>,
+    column_index: usize,
+) -> Option<FrameSlice<'frame>> {
+    row.column(column_index)
+        .map(|(buf, value)| FrameSlice::new_subslice(buf, value))
+}
+
 impl<'frame, 'metadata> Iterator for ColumnIterator<'frame, 'metadata> {
     type Item = Result<RawColumn<'frame, 'metadata>, DeserializationError>;
 
@@ -102,35 +132,16 @@ impl<'frame, 'metadata> Iterator for ColumnIterator<'frame, 'metadata> {
             .next()
             .expect("RangeFrom<usize> iterator exhausted: this indicates usize overflow (more than usize::MAX columns), which should be impossible in practice");
         let slice = match &mut self.source {
-            RowSource::Serialized(slice) => slice,
-            RowSource::Trie(row) => {
-                return Some(Ok(RawColumn {
-                    index: column_index,
-                    spec,
-                    slice: row
-                        .column(column_index)
-                        .map(|(buf, value)| FrameSlice::new_subslice(buf, value)),
-                }));
-            }
-        };
-        Some(
-            slice
+            RowSource::Serialized(slice) => slice
                 .read_cql_bytes()
-                .map(|slice| RawColumn {
-                    index: column_index,
-                    spec,
-                    slice,
-                })
-                .map_err(|err| {
-                    mk_deser_err::<Self>(
-                        BuiltinDeserializationErrorKind::RawColumnDeserializationFailed {
-                            column_index,
-                            column_name: spec.name().to_owned(),
-                            err: DeserializationError::new(err),
-                        },
-                    )
-                }),
-        )
+                .map_err(|err| mk_raw_column_err::<Self>(column_index, spec, err)),
+            RowSource::Trie(row) => Ok(read_trie_column(*row, column_index)),
+        };
+        Some(slice.map(|slice| RawColumn {
+            index: column_index,
+            spec,
+            slice,
+        }))
     }
 
     #[inline]

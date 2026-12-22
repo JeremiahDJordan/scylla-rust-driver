@@ -130,7 +130,7 @@ mod tests {
     };
 
     use super::super::tests::{CELL1, CELL2, serialize_cells, spec};
-    use super::RawRowLendingIterator;
+    use super::{ColumnIterator, RawRowLendingIterator};
 
     #[test]
     fn test_raw_row_lending_iterator_basic_parse() {
@@ -177,5 +177,33 @@ mod tests {
 
         iter.next().unwrap().unwrap();
         iter.next().unwrap().unwrap_err();
+    }
+
+    /// A row is returned as `RawRowIterator` returns it, also after a malformed one.
+    #[test]
+    fn test_raw_row_lending_iterator_malformed_row() {
+        let specs = ["b1", "b2"].map(|name| spec(name, ColumnType::Native(NativeType::Blob)));
+        let whole = serialize_cells([Some(CELL1), None, Some(CELL2), Some(CELL1)]);
+        for len in 0..=whole.len() {
+            let rows = DeserializedMetadataAndRawRows::new_for_test(
+                ResultMetadata::new_for_test(specs.len(), specs.to_vec()),
+                2,
+                whole.slice(..len),
+            );
+            let mut lending = RawRowLendingIterator::new(rows.clone());
+            for row in rows.rows_iter::<ColumnIterator>().unwrap() {
+                let columns = |row: ColumnIterator| {
+                    row.map(|c| c.unwrap().slice.map(|s| s.as_slice().to_vec()))
+                        .collect::<Vec<_>>()
+                };
+                match (row, lending.next().unwrap()) {
+                    (Ok(row), Ok(lent)) => assert_eq!(columns(row), columns(lent)),
+                    (Err(_), Err(_)) => assert!(len < whole.len()),
+                    (row, lent) => panic!("{} but {}", row.is_ok(), lent.is_ok()),
+                }
+            }
+            assert_eq!(lending.size_hint(), (0, Some(0)));
+            assert!(lending.next().is_none());
+        }
     }
 }

@@ -150,11 +150,14 @@ pub struct TrieRowsStorage {
 }
 
 /// A decoded row, whose values borrow from the response.
+// `ColumnIterator` has either this or a `FrameSlice`. If this was larger, it would slow down
+// reading serialized rows.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TrieRow<'frame> {
-    segments: &'frame [TrieSegment],
-    arena: &'frame Bytes,
-    cells: &'frame [TrieCellRef],
+    segments: &'frame Vec<TrieSegment>,
+    rows: &'frame DecodedRows,
+    /// The index of the first column of the row in the cells of all rows.
+    first_cell: usize,
 }
 
 impl TrieRowsStorage {
@@ -194,7 +197,9 @@ impl TrieRowsStorage {
     ///
     /// # Panics
     ///
-    /// If `row` is not less than `row_count`.
+    /// If the number of `specs` is not that of the projection slots. If `row` is not less than
+    /// `row_count`, this panics if the rows have an order of their own, and otherwise reading a
+    /// column of the row does.
     pub(crate) fn row(
         &self,
         specs: &[ColumnSpec<'_>],
@@ -217,10 +222,11 @@ impl TrieRowsStorage {
             _ => row,
         };
         let columns = self.layout.projection_slots.len();
+        assert_eq!(specs.len(), columns);
         Ok(TrieRow {
             segments: &self.segments,
-            arena: &decoded.arena,
-            cells: &decoded.cells[row * columns..][..columns],
+            rows: decoded,
+            first_cell: row * columns,
         })
     }
 }
@@ -229,14 +235,14 @@ impl<'frame> TrieRow<'frame> {
     /// Returns the serialized value of a column and the buffer it is in, or `None` if it is null.
     #[inline]
     pub(crate) fn column(&self, index: usize) -> Option<(&'frame Bytes, &'frame [u8])> {
-        let (buf, start, len) = match self.cells[index] {
+        let (buf, start, len) = match self.rows.cells[self.first_cell + index] {
             TrieCellRef::Null => return None,
             TrieCellRef::Trie {
                 segment,
                 start,
                 len,
             } => (&self.segments[segment as usize].trie, start, len),
-            TrieCellRef::Arena { start, len } => (self.arena, start, len),
+            TrieCellRef::Arena { start, len } => (&self.rows.arena, start, len),
         };
         Some((buf, &buf[start as usize..][..len as usize]))
     }

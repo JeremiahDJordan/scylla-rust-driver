@@ -152,6 +152,32 @@ pub(crate) mod tests {
         bytes.freeze()
     }
 
+    /// Generates the same numbers in every run.
+    pub(crate) struct Xorshift(u64);
+
+    impl Default for Xorshift {
+        fn default() -> Self {
+            Self(0x2545f4914f6cdd1d)
+        }
+    }
+
+    impl Xorshift {
+        /// A number less than `bound`.
+        pub(crate) fn below(&mut self, bound: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 16) as usize % bound
+        }
+
+        /// Up to `max_len` bytes.
+        pub(crate) fn bytes(&mut self, max_len: usize) -> Vec<u8> {
+            (0..self.below(max_len + 1))
+                .map(|_| self.below(256) as u8)
+                .collect()
+        }
+    }
+
     pub(crate) const fn spec<'a>(name: &'a str, typ: ColumnType<'a>) -> ColumnSpec<'a> {
         ColumnSpec::borrowed(name, typ, TableSpec::borrowed("ks", "tbl"))
     }
