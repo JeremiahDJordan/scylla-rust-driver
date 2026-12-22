@@ -24,9 +24,7 @@ use crate::frame::response::authenticate::Authenticate;
 use crate::frame::response::result::{ResultMetadata, TableSpec};
 use crate::frame::response::{self, error};
 use crate::frame::response::{Error, Response};
-use crate::frame::segment::{
-    self, EnvelopeAssembler, ResponseBody, ResponseEnvelope, SegmentEncoder,
-};
+use crate::frame::segment::{EnvelopeAssembler, ResponseBody, ResponseEnvelope, SegmentEncoder};
 use crate::frame::types::SerialConsistency;
 use crate::frame::{
     self, FrameParams, SerializedRequest,
@@ -47,7 +45,6 @@ use crate::statement::batch::{Batch, BatchStatement};
 use crate::statement::prepared::{PreparedStatement, RawPreparedStatement};
 use crate::statement::unprepared::Statement;
 use crate::statement::{Consistency, PageSize};
-use bytes::BytesMut;
 use futures::FutureExt;
 use futures::future::{BoxFuture, RemoteHandle};
 use futures::stream::{FuturesUnordered, TryStreamExt};
@@ -580,25 +577,13 @@ enum ResponseReader<R> {
     Envelopes(BufReader<R>),
     /// Protocol v5 segments.
     Segments {
-        reader: R,
+        reader: BufReader<R>,
         lz4: bool,
-        /// Bytes read past the last segment.
-        read_ahead: BytesMut,
         assembler: EnvelopeAssembler,
     },
 }
 
 impl<R: AsyncRead + Unpin> ResponseReader<R> {
-    /// Switches to segment framing, preserving any bytes buffered in `reader`.
-    fn segments(reader: BufReader<R>, lz4: bool) -> Self {
-        Self::Segments {
-            lz4,
-            read_ahead: BytesMut::from(reader.buffer()),
-            reader: reader.into_inner(),
-            assembler: EnvelopeAssembler::default(),
-        }
-    }
-
     async fn next(&mut self) -> Result<ResponseEnvelope, FrameHeaderParseError> {
         match self {
             Self::Envelopes(reader) => {
@@ -608,13 +593,12 @@ impl<R: AsyncRead + Unpin> ResponseReader<R> {
             Self::Segments {
                 reader,
                 lz4,
-                read_ahead,
                 assembler,
             } => loop {
                 if let Some(envelope) = assembler.next_envelope()? {
                     return Ok(envelope);
                 }
-                assembler.push(segment::read_segment(reader, read_ahead, *lz4).await?)?;
+                assembler.read_segment(reader, *lz4).await?;
             },
         }
     }
@@ -1868,7 +1852,11 @@ impl Connection {
                 router_handle
                     .framing
                     .store(framing, AtomicOrdering::Release);
-                reader = ResponseReader::segments(read_half, lz4);
+                reader = ResponseReader::Segments {
+                    reader: read_half,
+                    lz4,
+                    assembler: EnvelopeAssembler::default(),
+                };
             }
 
             // v5 compresses segments; the envelope's compression flag is ignored.
@@ -2797,7 +2785,7 @@ mod tests {
     };
     use std::assert_matches;
 
-    use bytes::{Bytes, BytesMut};
+    use bytes::Bytes;
     use tokio::select;
     use tokio::sync::mpsc;
     use tokio::task::JoinHandle;
@@ -4237,10 +4225,9 @@ mod tests {
             }
         }
         let mut encoder = SegmentEncoder::new(false);
-        let mut buf = BytesMut::new();
         let mut payload = Vec::new();
         loop {
-            let Ok(segment) = read_segment(&mut reader, &mut buf, false).await else {
+            let Ok(segment) = read_segment(&mut reader, false).await else {
                 return;
             };
             payload.extend_from_slice(&segment.into_bytes().unwrap());
