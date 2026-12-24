@@ -6,14 +6,22 @@
 use super::row::{BuiltinDeserializationErrorKind, ColumnIterator, DeserializeRow, mk_deser_err};
 use super::{DeserializationError, FrameSlice, TypeCheckError};
 use crate::frame::response::result::ColumnSpec;
+use crate::frame::trie::TrieRowsStorage;
 use std::marker::PhantomData;
+
+/// Where the rows of a result are read from.
+#[derive(Debug)]
+enum RowsSource<'frame> {
+    Serialized(FrameSlice<'frame>),
+    Trie(&'frame TrieRowsStorage),
+}
 
 /// Iterates over the whole result, returning raw rows.
 #[derive(Debug)]
 pub struct RawRowIterator<'frame, 'metadata> {
     specs: &'metadata [ColumnSpec<'metadata>],
     remaining: usize,
-    slice: FrameSlice<'frame>,
+    source: RowsSource<'frame>,
 }
 
 impl<'frame, 'metadata> RawRowIterator<'frame, 'metadata> {
@@ -31,7 +39,20 @@ impl<'frame, 'metadata> RawRowIterator<'frame, 'metadata> {
         Self {
             specs,
             remaining,
-            slice,
+            source: RowsSource::Serialized(slice),
+        }
+    }
+
+    /// Creates a new iterator over the raw rows of a `TRIE_ROWS` response.
+    #[inline]
+    pub fn new_trie(
+        specs: &'metadata [ColumnSpec<'metadata>],
+        rows: &'frame TrieRowsStorage,
+    ) -> Self {
+        Self {
+            specs,
+            remaining: rows.row_count(),
+            source: RowsSource::Trie(rows),
         }
     }
 
@@ -56,11 +77,18 @@ impl<'frame, 'metadata> Iterator for RawRowIterator<'frame, 'metadata> {
     fn next(&mut self) -> Option<Self::Item> {
         self.remaining = self.remaining.checked_sub(1)?;
 
-        let iter = ColumnIterator::new(self.specs, self.slice);
+        let slice = match &mut self.source {
+            RowsSource::Serialized(slice) => slice,
+            RowsSource::Trie(rows) => {
+                let row = rows.row_count() - self.remaining - 1;
+                return Some(ColumnIterator::new_trie(self.specs, rows, row));
+            }
+        };
+        let iter = ColumnIterator::new(self.specs, *slice);
 
         // Skip the row here, manually
         for (column_index, spec) in self.specs.iter().enumerate() {
-            if let Err(err) = self.slice.read_cql_bytes() {
+            if let Err(err) = slice.read_cql_bytes() {
                 return Some(Err(mk_deser_err::<Self>(
                     BuiltinDeserializationErrorKind::RawColumnDeserializationFailed {
                         column_index,
