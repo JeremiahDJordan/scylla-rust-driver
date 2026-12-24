@@ -16,10 +16,12 @@ const SEGMENT_FLAG_SINGLE_PARTITION: u8 = 0x01;
 const SEGMENT_FLAG_REVERSED: u8 = 0x02;
 /// Set if a selected static column is in the trie, which can have a static row without it too.
 const SEGMENT_FLAG_HAS_STATIC_ROW: u8 = 0x04;
+const SEGMENT_FLAG_HAS_ROW_ORDER: u8 = 0x08;
 const SEGMENT_FLAG_HAS_COLUMN_REMAP: u8 = 0x10;
 const SEGMENT_FLAGS: u8 = SEGMENT_FLAG_SINGLE_PARTITION
     | SEGMENT_FLAG_REVERSED
     | SEGMENT_FLAG_HAS_STATIC_ROW
+    | SEGMENT_FLAG_HAS_ROW_ORDER
     | SEGMENT_FLAG_HAS_COLUMN_REMAP;
 
 fn read_byte(buf: &mut &[u8]) -> StdResult<u8, String> {
@@ -175,10 +177,35 @@ pub(super) fn deser_trie_rows(
     let segments = (0..read_count(buf, "Segment count")?)
         .map(|_| deser_trie_segment(buf, frame, &layout.projection_slots))
         .collect::<StdResult<Vec<_>, _>>()?;
+    if segments.len() > 1 && segments.iter().any(|s| s.row_order.is_some()) {
+        return Err(format!("Row order in one of {} segments", segments.len()));
+    }
     if !buf.is_empty() {
         return Err(format!("{} bytes after the last segment", buf.len()));
     }
     TrieRowsStorage::new(layout, segments)
+}
+
+/// Reads the indexes in the trie of the rows of the result.
+fn deser_row_order(buf: &mut &[u8], row_count: usize) -> StdResult<Vec<usize>, String> {
+    if row_count > buf.len() {
+        return Err(format!(
+            "Row order of {row_count} rows exceeds the {} bytes that are left",
+            buf.len()
+        ));
+    }
+    let mut is_ordered = vec![false; row_count];
+    (0..row_count)
+        .map(|_| {
+            let row = read_vint(buf, "Index in a row order")?;
+            match is_ordered.get_mut(row) {
+                Some(is_ordered) if !*is_ordered => *is_ordered = true,
+                Some(_) => return Err(format!("Row order has the row {row} twice")),
+                None => return Err(format!("Row order has the row {row} of {row_count}")),
+            }
+            Ok(row)
+        })
+        .collect()
 }
 
 fn deser_trie_segment(
@@ -218,12 +245,18 @@ fn deser_trie_segment(
             trie.len()
         ));
     }
+    let row_order = if flags & SEGMENT_FLAG_HAS_ROW_ORDER != 0 {
+        Some(deser_row_order(buf, row_count)?)
+    } else {
+        None
+    };
     Ok(TrieSegment {
         row_count,
         partition_key,
         is_reversed,
         column_map,
         trie,
+        row_order,
     })
 }
 
@@ -449,12 +482,25 @@ mod tests {
     }
 
     #[test]
-    fn rejects_segments_with_a_row_order() {
-        // The index of the row follows the trie.
-        let body = hex(&[METADATA, LAYOUT, "01 09 01", KEY, TRIE, "00"]);
+    fn rejects_malformed_row_orders() {
+        for (order, expected) in [
+            ("00 01 00", "Row order has the row 0 twice"),
+            ("00 01 03", "Row order has the row 3 of 3"),
+            (
+                "00 01",
+                "Row order of 3 rows exceeds the 2 bytes that are left",
+            ),
+            ("00 01 80", "Index in a row order: unexpected end of file"),
+        ] {
+            let body = hex(&[METADATA, LAYOUT, "01 09 03", KEY, TRIE, order]);
+            assert_eq!(deserialize(&body, None).unwrap_err(), expected);
+        }
+
+        let segment = ["09 01", KEY, TRIE, "00"].concat();
+        let body = hex(&[METADATA, LAYOUT, "02", &segment, &segment]);
         assert_eq!(
             deserialize(&body, None).unwrap_err(),
-            "Unknown segment flags: 0x09"
+            "Row order in one of 2 segments"
         );
     }
 

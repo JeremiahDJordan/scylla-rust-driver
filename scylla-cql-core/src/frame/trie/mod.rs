@@ -106,6 +106,9 @@ pub struct TrieSegment {
     pub column_map: Option<ColumnMap>,
     /// The trie, whose root node ends the buffer.
     pub trie: Bytes,
+    /// The index in the trie of each row of the result, a permutation of `0..row_count`. Only the
+    /// segment of a response with a single one can have it.
+    pub row_order: Option<Vec<usize>>,
 }
 
 /// Reference to the serialized value of a column of a row.
@@ -204,6 +207,15 @@ impl TrieRowsStorage {
             })
             .as_ref()
             .map_err(Clone::clone)?;
+        let row = match self.segments.as_slice() {
+            [
+                TrieSegment {
+                    row_order: Some(order),
+                    ..
+                },
+            ] => order[row],
+            _ => row,
+        };
         let columns = self.layout.projection_slots.len();
         Ok(TrieRow {
             segments: &self.segments,
@@ -955,6 +967,7 @@ mod tests {
             is_reversed,
             column_map: None,
             trie: Bytes::from(write_trie(entries, is_reversed)),
+            row_order: None,
         }
     }
 
@@ -1028,6 +1041,19 @@ mod tests {
         assert_eq!(
             read(&layout, segment(&entries, 2, true)).unwrap(),
             [2, 1].map(|ck| vec![int(ck), int(ck * 10)])
+        );
+    }
+
+    #[test]
+    fn returns_rows_in_their_order() {
+        let entries = two_static_and_two_regular_columns(&[1, 2, 3]);
+        let segment = TrieSegment {
+            row_order: Some(vec![2, 0, 1]),
+            ..segment(&entries, 3, false)
+        };
+        assert_eq!(
+            read(&slots(&[CK, REGULAR]), segment).unwrap(),
+            [3, 1, 2].map(|ck| vec![int(ck), int(ck * 10)])
         );
     }
 
