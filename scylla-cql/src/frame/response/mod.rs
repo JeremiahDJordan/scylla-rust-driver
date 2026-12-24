@@ -6,6 +6,7 @@ pub use scylla_cql_core::frame::response::error;
 pub mod event;
 pub mod result;
 pub mod supported;
+mod trie_rows;
 
 use std::sync::Arc;
 

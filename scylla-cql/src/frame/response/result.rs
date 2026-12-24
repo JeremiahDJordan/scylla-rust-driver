@@ -13,6 +13,7 @@ use crate::frame::frame_errors::{
 use crate::frame::protocol_features::ProtocolFeatures;
 use crate::frame::request::query::PagingStateResponse;
 use crate::frame::response::event::SchemaChangeEvent;
+use crate::frame::trie::{TrieLayoutDescriptor, TrieRowsStorage};
 use crate::frame::types;
 use bytes::Bytes;
 use std::borrow::Cow;
@@ -111,6 +112,9 @@ pub struct ResultMetadata<'a> {
     // parsing. The parsed `Vec`s have exact capacity, so converting doesn't
     // reallocate.
     col_specs: Box<[ColumnSpec<'a>]>,
+    // The layout of `RESULT:Trie_rows` with these columns, if it was sent. Like the metadata, it
+    // is cached in a prepared statement for responses without metadata.
+    trie_layout: Option<Arc<TrieLayoutDescriptor>>,
 }
 
 impl<'a> ResultMetadata<'a> {
@@ -131,6 +135,20 @@ impl<'a> ResultMetadata<'a> {
         &self.col_specs
     }
 
+    /// Retrieves the layout of `RESULT:Trie_rows` with these columns, if it was sent.
+    #[inline]
+    pub fn trie_layout(&self) -> Option<&Arc<TrieLayoutDescriptor>> {
+        self.trie_layout.as_ref()
+    }
+
+    /// Returns the metadata with another layout of `RESULT:Trie_rows`.
+    pub fn with_trie_layout(self, trie_layout: Option<Arc<TrieLayoutDescriptor>>) -> Self {
+        Self {
+            trie_layout,
+            ..self
+        }
+    }
+
     /// Creates a new mock empty [ResultMetadata] with 0 columns.
     /// Used only for testing purposes.
     // Preferred to implementing Default, because users shouldn't be encouraged to create
@@ -141,6 +159,7 @@ impl<'a> ResultMetadata<'a> {
             id: None,
             col_count: 0,
             col_specs: Box::default(),
+            trie_layout: None,
         }
     }
 
@@ -153,6 +172,7 @@ impl<'a> ResultMetadata<'a> {
                 .into_iter()
                 .map(|spec| spec.into_owned())
                 .collect(),
+            trie_layout: self.trie_layout,
         }
     }
 }
@@ -304,8 +324,9 @@ mod self_borrowed_metadata {
 use self_borrowed_metadata::SelfBorrowedMetadataContainer;
 
 use super::custom_type_parser::CustomTypeParser;
+use super::trie_rows::deser_trie_rows;
 
-/// RESULT:Rows response, in partially serialized form.
+/// RESULT:Rows or RESULT:Trie_rows response, in partially serialized form.
 ///
 /// Paging state and metadata are deserialized, rows remain serialized.
 #[derive(Debug, Clone)]
@@ -313,6 +334,8 @@ pub struct DeserializedMetadataAndRawRows {
     metadata: ResultMetadataHolder,
     rows_count: usize,
     raw_rows: Bytes,
+    // The rows of RESULT:Trie_rows, for which `raw_rows` is empty.
+    trie_rows: Option<Arc<TrieRowsStorage>>,
     raw_metadata_and_rows_bytes_size: usize,
 }
 
@@ -340,7 +363,10 @@ impl DeserializedMetadataAndRawRows {
     /// Returns the serialized size of the raw rows.
     #[inline]
     pub fn rows_bytes_size(&self) -> usize {
-        self.raw_rows.len()
+        match &self.trie_rows {
+            Some(trie_rows) => trie_rows.bytes_size(),
+            None => self.raw_rows.len(),
+        }
     }
 
     /// Returns the serialized size of the raw metadata and raw rows.
@@ -358,12 +384,25 @@ impl DeserializedMetadataAndRawRows {
             metadata: ResultMetadataHolder::mock_empty(),
             rows_count: 0,
             raw_rows: Bytes::new(),
+            trie_rows: None,
             raw_metadata_and_rows_bytes_size: 0,
         }
     }
 
-    pub(crate) fn into_inner(self) -> (ResultMetadataHolder, usize, Bytes) {
-        (self.metadata, self.rows_count, self.raw_rows)
+    pub(crate) fn into_inner(
+        self,
+    ) -> (
+        ResultMetadataHolder,
+        usize,
+        Bytes,
+        Option<Arc<TrieRowsStorage>>,
+    ) {
+        (
+            self.metadata,
+            self.rows_count,
+            self.raw_rows,
+            self.trie_rows,
+        )
     }
 
     /// Creates a typed iterator over the rows that lazily deserializes
@@ -377,16 +416,23 @@ impl DeserializedMetadataAndRawRows {
     where
         'frame: 'metadata,
     {
-        let frame_slice = FrameSlice::new(&self.raw_rows);
-        let raw = RawRowIterator::new(
-            self.rows_count,
-            self.metadata.inner().col_specs(),
-            frame_slice,
-        );
+        let specs = self.metadata.inner().col_specs();
+        let raw = match &self.trie_rows {
+            Some(trie_rows) => RawRowIterator::new_trie(specs, trie_rows),
+            None => RawRowIterator::new(self.rows_count, specs, FrameSlice::new(&self.raw_rows)),
+        };
         TypedRowIterator::new(raw)
     }
 
+    /// Returns the rows of RESULT:Trie_rows, or `None` for RESULT:Rows.
+    #[inline]
+    pub fn trie_rows(&self) -> Option<&TrieRowsStorage> {
+        self.trie_rows.as_deref()
+    }
+
     /// Allows to retrieve raw rows, without the need for deserialization.
+    ///
+    /// Those of RESULT:Trie_rows are not in this form, and the result is empty.
     pub fn raw_rows(&self) -> &Bytes {
         &self.raw_rows
     }
@@ -518,7 +564,9 @@ fn deser_type_borrowed<'frame>(
     deser_type_generic(buf, |buf| types::read_string(buf), CustomTypeParser::parse)
 }
 
-fn deser_type_owned(buf: &mut &[u8]) -> StdResult<ColumnType<'static>, CqlTypeParseError> {
+pub(super) fn deser_type_owned(
+    buf: &mut &[u8],
+) -> StdResult<ColumnType<'static>, CqlTypeParseError> {
     deser_type_generic(
         buf,
         |buf| types::read_string(buf).map(ToOwned::to_owned),
@@ -680,6 +728,7 @@ fn deser_result_metadata(
             id: None,
             col_count,
             col_specs: Box::default(),
+            trie_layout: None,
         }
     } else {
         deser_result_metadata_body_owned(buf, col_count, global_tables_spec, metadata_changed)?
@@ -689,11 +738,13 @@ fn deser_result_metadata(
 
 impl DeserializedMetadataAndRawRows {
     /// Deserializes RESULT:Rows: its metadata and rows count. Keeps rows in the serialized form.
+    /// With `is_trie_rows`, does the same with RESULT:Trie_rows.
     ///
     /// If metadata is cached (in the PreparedStatement), it is reused (shared) from cache
     /// instead of deserializing.
     fn deserialize(
         mut frame: Bytes,
+        is_trie_rows: bool,
         cached_metadata: Option<&Arc<ResultMetadata<'static>>>,
         features: &ProtocolFeatures,
     ) -> StdResult<(Self, PagingStateResponse), ResultMetadataAndRowsCountParseError> {
@@ -755,6 +806,23 @@ impl DeserializedMetadataAndRawRows {
             }
         };
 
+        if is_trie_rows {
+            // The layout comes with the metadata, so it is cached with it too.
+            let cached_layout =
+                no_metadata.then(|| metadata_deserialized.inner().trie_layout().cloned());
+            let col_count = metadata_deserialized.inner().col_specs().len();
+            let trie_rows = deser_trie_rows(&row_count_and_raw_rows, cached_layout, col_count)
+                .map_err(ResultMetadataAndRowsCountParseError::MalformedTrieRows)?;
+            let rows = Self {
+                metadata: metadata_deserialized,
+                rows_count: trie_rows.row_count(),
+                raw_rows: Bytes::new(),
+                trie_rows: Some(Arc::new(trie_rows)),
+                raw_metadata_and_rows_bytes_size,
+            };
+            return Ok((rows, paging_state));
+        }
+
         let mut raw_rows = row_count_and_raw_rows;
         let rows_count = types::parse_prefix(&mut raw_rows, types::read_int_length)
             .map_err(ResultMetadataAndRowsCountParseError::RowsCountParseError)?;
@@ -763,6 +831,7 @@ impl DeserializedMetadataAndRawRows {
             metadata: metadata_deserialized,
             rows_count,
             raw_rows,
+            trie_rows: None,
             raw_metadata_and_rows_bytes_size,
         };
 
@@ -802,6 +871,7 @@ fn deser_result_metadata_body_generic<'frame, 'result>(
         id: new_metadata_id,
         col_count,
         col_specs: col_specs.into_boxed_slice(),
+        trie_layout: None,
     })
 }
 
@@ -945,12 +1015,21 @@ impl Result {
                 0x0001 => Void,
                 0x0002 => Rows(DeserializedMetadataAndRawRows::deserialize(
                     buf_bytes,
+                    false,
                     cached_metadata,
                     features,
                 )?),
                 0x0003 => SetKeyspace(deser_set_keyspace(&mut &*buf_bytes)?),
                 0x0004 => Prepared(deser_prepared(&mut &*buf_bytes, features)?),
                 0x0005 => SchemaChange(deser_schema_change(&mut &*buf_bytes)?),
+                0x0040 if features.is_trie_format_enabled() => {
+                    Rows(DeserializedMetadataAndRawRows::deserialize(
+                        buf_bytes,
+                        true,
+                        cached_metadata,
+                        features,
+                    )?)
+                }
                 id => return Err(CqlResultParseError::UnknownResultId(id)),
             },
         )
@@ -1090,6 +1169,7 @@ mod test_utils {
                 id: None,
                 col_count,
                 col_specs: col_specs.into_boxed_slice(),
+                trie_layout: None,
             }
         }
 
@@ -1204,6 +1284,7 @@ mod test_utils {
                 metadata: ResultMetadataHolder::SharedCached(Arc::new(metadata)),
                 rows_count,
                 raw_rows,
+                trie_rows: None,
                 raw_metadata_and_rows_bytes_size: 0,
             }
         }

@@ -59,6 +59,10 @@ pub struct ProtocolFeatures {
     /// Does the server supports sending metadata id (introduced in CQL v5) for CQL v4.
     pub scylla_metadata_id_supported: bool,
 
+    /// Whether the server supports Cassandra CEP-57 `TRIE_FORMAT=1` (`TRIE_ROWS` results).
+    /// Negotiated only on CQL v5+.
+    pub trie_format_enabled: bool,
+
     /// The protocol version the connection uses.
     pub protocol_version: ProtocolVersion,
 }
@@ -76,6 +80,7 @@ impl ProtocolFeatures {
             tablets_v1_supported: Self::check_tablets_routing_v1_support(supported),
             tablets_v2_supported: Self::check_tablets_routing_v2_support(supported),
             scylla_metadata_id_supported: Self::check_scylla_metadata_id_support(supported),
+            trie_format_enabled: false,
             protocol_version: ProtocolVersion::V4,
         }
     }
@@ -105,6 +110,11 @@ impl ProtocolFeatures {
 
     fn check_scylla_metadata_id_support(supported: &HashMap<String, Vec<String>>) -> bool {
         supported.contains_key(SCYLLA_USE_METADATA_ID_KEY)
+    }
+
+    /// Whether `TRIE_FORMAT=1` was negotiated.
+    pub fn is_trie_format_enabled(&self) -> bool {
+        self.protocol_version >= ProtocolVersion::V5 && self.trie_format_enabled
     }
 
     // Looks up a field which starts with `key=` and returns the rest
