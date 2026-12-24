@@ -343,6 +343,7 @@ pub(crate) struct ConnectionConfig {
     pub(crate) shard_aware_local_port_range: ShardAwarePortRange,
     pub(crate) compression: Option<Compression>,
     pub(crate) protocol_version: ProtocolVersionPolicy,
+    pub(crate) trie_format_enabled: bool,
     pub(crate) tcp_socket_options: TcpSocketOptions,
     pub(crate) timestamp_generator: Option<Arc<dyn TimestampGenerator>>,
     pub(crate) tls_provider: Option<TlsProvider>,
@@ -419,6 +420,7 @@ impl ConnectionConfig {
             shard_aware_local_port_range: self.shard_aware_local_port_range.clone(),
             compression: self.compression,
             protocol_version: self.protocol_version,
+            trie_format_enabled: self.trie_format_enabled,
             negotiated_version: Default::default(),
             tcp_socket_options: self.tcp_socket_options.clone(),
             timestamp_generator: self.timestamp_generator.clone(),
@@ -449,6 +451,7 @@ pub(crate) struct HostConnectionConfig {
     pub(crate) shard_aware_local_port_range: ShardAwarePortRange,
     pub(crate) compression: Option<Compression>,
     pub(crate) protocol_version: ProtocolVersionPolicy,
+    pub(crate) trie_format_enabled: bool,
     /// With [`ProtocolVersionPolicy::Highest`], the number of the version the
     /// host last negotiated (0 if none yet), shared by the connections of the
     /// host's pool.
@@ -484,6 +487,7 @@ impl Default for HostConnectionConfig {
             shard_aware_local_port_range: ShardAwarePortRange::EPHEMERAL_PORT_RANGE,
             compression: None,
             protocol_version: ProtocolVersionPolicy::V4,
+            trie_format_enabled: false,
             negotiated_version: Default::default(),
             tcp_socket_options: TcpSocketOptions::default(),
             timestamp_generator: None,
@@ -522,6 +526,7 @@ impl Default for ConnectionConfig {
             shard_aware_local_port_range: ShardAwarePortRange::EPHEMERAL_PORT_RANGE,
             compression: None,
             protocol_version: ProtocolVersionPolicy::V4,
+            trie_format_enabled: false,
             tcp_socket_options: TcpSocketOptions::default(),
             timestamp_generator: None,
             tls_provider: None,
@@ -2452,6 +2457,7 @@ async fn open_connection_with_version(
     // Parse nonstandard protocol extensions.
     let mut protocol_features = ProtocolFeatures::parse_from_supported(&supported.options);
     protocol_features.protocol_version = protocol_version;
+    protocol_features.trie_format_enabled &= config.trie_format_enabled;
 
     // At the beginning, Connection assumes no sharding and no protocol extensions;
     // now that we know them, let's turn them on in the driver.
@@ -4166,6 +4172,26 @@ mod tests {
         listener: tokio::net::TcpListener,
         startup_reply: (u8, Vec<u8>),
         reply_delay: Duration,
+        handle: impl FnMut(u8, &[u8]) -> (u8, Vec<u8>) + Send + 'static,
+        received: Received,
+    ) {
+        fake_v5_server_with_supported(
+            listener,
+            vec![0, 0],
+            startup_reply,
+            reply_delay,
+            handle,
+            received,
+        )
+        .await;
+    }
+
+    /// [`fake_v5_server`] answering OPTIONS with `supported_body`.
+    async fn fake_v5_server_with_supported(
+        listener: tokio::net::TcpListener,
+        supported_body: Vec<u8>,
+        startup_reply: (u8, Vec<u8>),
+        reply_delay: Duration,
         mut handle: impl FnMut(u8, &[u8]) -> (u8, Vec<u8>) + Send + 'static,
         received: Received,
     ) {
@@ -4188,9 +4214,9 @@ mod tests {
             received.lock().unwrap().push((false, header[4], body));
             let stream = [header[2], header[3]];
             match header[4] {
-                // OPTIONS: an empty SUPPORTED.
+                // OPTIONS
                 0x05 => writer
-                    .write_all(&envelope(stream, 0x06, &[0, 0]))
+                    .write_all(&envelope(stream, 0x06, &supported_body))
                     .await
                     .unwrap(),
                 // STARTUP
@@ -4439,5 +4465,296 @@ mod tests {
             .count();
         assert_eq!(executes, 2);
         server.abort();
+    }
+
+    fn trie_format_supported_body(versions: Option<&[&str]>) -> Vec<u8> {
+        let mut supported = Vec::new();
+        match versions {
+            None => wire::write_short(0, &mut supported),
+            Some(versions) => {
+                wire::write_short(1, &mut supported);
+                wire::write_string("TRIE_FORMAT", &mut supported).unwrap();
+                wire::write_short(versions.len() as u16, &mut supported);
+                for v in versions {
+                    wire::write_string(v, &mut supported).unwrap();
+                }
+            }
+        }
+        supported
+    }
+
+    async fn open_trie_connection(
+        advertised: Option<&[&str]>,
+        trie_format_enabled: bool,
+        handle: impl FnMut(u8, &[u8]) -> (u8, Vec<u8>) + Send + 'static,
+    ) -> (Connection, Received, tokio::task::JoinHandle<()>) {
+        let (listener, endpoint) = v5_listener().await;
+        let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server = tokio::spawn(fake_v5_server_with_supported(
+            listener,
+            trie_format_supported_body(advertised),
+            (0x02, Vec::new()),
+            Duration::ZERO,
+            handle,
+            Arc::clone(&received),
+        ));
+        let config = HostConnectionConfig {
+            trie_format_enabled,
+            ..v5_config()
+        };
+        let (connection, _) = open_connection(&endpoint, None, &config).await.unwrap();
+        (connection, received, server)
+    }
+
+    /// Opens a connection to a server advertising `advertised` and returns whether
+    /// `TRIE_FORMAT` was negotiated and the value sent in STARTUP.
+    async fn negotiate_trie_format(
+        advertised: Option<&[&str]>,
+        trie_format_enabled: bool,
+    ) -> (bool, Option<String>) {
+        let (connection, received, server) =
+            open_trie_connection(advertised, trie_format_enabled, |opcode, _| {
+                panic!("unexpected opcode {opcode}")
+            })
+            .await;
+        let startup = received
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| !r.0 && r.1 == 0x01)
+            .map(|r| r.2.clone())
+            .unwrap();
+        server.abort();
+        assert!(!connection.is_to_scylladb());
+        let mut options = types::read_string_map(&mut startup.as_slice()).unwrap();
+        (
+            connection
+                .features
+                .protocol_features
+                .is_trie_format_enabled(),
+            options.remove("TRIE_FORMAT"),
+        )
+    }
+
+    #[tokio::test]
+    async fn trie_format_1_negotiated_when_advertised_and_enabled() {
+        setup_tracing();
+        let one = Some("1".to_string());
+        assert_eq!(
+            negotiate_trie_format(Some(&["1"]), true).await,
+            (true, one.clone())
+        );
+        assert_eq!(
+            negotiate_trie_format(Some(&["1", "2"]), true).await,
+            (true, one)
+        );
+        assert_eq!(
+            negotiate_trie_format(Some(&["2"]), true).await,
+            (false, None)
+        );
+        assert_eq!(negotiate_trie_format(None, true).await, (false, None));
+        assert_eq!(
+            negotiate_trie_format(Some(&["1"]), false).await,
+            (false, None)
+        );
+    }
+
+    /// RESULT:Trie_rows with a row of `(pk int PRIMARY KEY, v int, w int)` for each of `pks`, with
+    /// `v = pk * 10` and `w = pk * 100`, of which `columns` are selected. The `flags` are those of
+    /// the result metadata; with `NO_METADATA` there is no layout either.
+    fn trie_rows_result(
+        columns: &[&str],
+        flags: i32,
+        new_id: Option<&[u8]>,
+        pks: &[i32],
+    ) -> Vec<u8> {
+        let mut b = 0x40_i32.to_be_bytes().to_vec(); // RESULT kind = Trie_rows
+        let no_metadata = flags & 0x0004 != 0;
+        wire::write_int(flags | if no_metadata { 0 } else { 0x0001 }, &mut b);
+        wire::write_int(columns.len() as i32, &mut b);
+        if !no_metadata {
+            if let Some(id) = new_id {
+                wire::write_short_bytes(id, &mut b).unwrap();
+            }
+            wire::write_string("ks", &mut b).unwrap();
+            wire::write_string("t", &mut b).unwrap();
+            for name in columns {
+                wire::write_string(name, &mut b).unwrap();
+                wire::write_short(0x0009, &mut b); // INT
+            }
+            // Layout: Murmur3, an INT partition key, no clustering, pk and regular columns.
+            b.extend([0, 1, 0, 9, 0, columns.len() as u8, 0, 0]);
+            b.extend(std::iter::repeat_n(4, columns.len() - 1));
+        }
+        b.push(pks.len() as u8);
+        for pk in pks {
+            // A segment with a single partition and row.
+            b.extend([1, 1, 4]);
+            b.extend(pk.to_be_bytes());
+            b.push(19);
+            // The leaves of two cells, their branch below the row, and the path to that.
+            b.extend((pk * 10).to_be_bytes());
+            b.push(0x14);
+            b.extend((pk * 100).to_be_bytes());
+            b.extend([0x14, 5, 1, 0, 0xA0, 8, 1, 0xF5, 0x38, 0x70]);
+        }
+        b
+    }
+
+    fn int_rows(response: crate::response::QueryResponse) -> Vec<Vec<i32>> {
+        let rows = response
+            .into_non_error_query_response()
+            .unwrap()
+            .into_query_result_with_unknown_coordinator()
+            .unwrap()
+            .into_rows_result()
+            .unwrap();
+        match rows.column_specs().len() {
+            2 => rows
+                .rows::<(i32, i32)>()
+                .unwrap()
+                .map(|r| r.map(|(a, b)| vec![a, b]))
+                .collect::<Result<_, _>>()
+                .unwrap(),
+            3 => rows
+                .rows::<(i32, i32, i32)>()
+                .unwrap()
+                .map(|r| r.map(|(a, b, c)| vec![a, b, c]))
+                .collect::<Result<_, _>>()
+                .unwrap(),
+            n => panic!("unexpected column count {n}"),
+        }
+    }
+
+    /// The result metadata id that an EXECUTE has to send, the response to it and the number of
+    /// columns to check, or none if the response is an error after which the statement is prepared
+    /// again.
+    type ExecuteStep = (&'static [u8], (u8, Vec<u8>), Option<usize>);
+
+    /// Executes a statement on a TRIE_FORMAT connection. Each EXECUTE has to skip metadata. The id
+    /// of the metadata in PREPARED is `P`.
+    async fn check_trie_format_executions(steps: Vec<ExecuteStep>, pks: &[i32]) {
+        let prepared = {
+            let mut p = 4_i32.to_be_bytes().to_vec();
+            wire::write_short_bytes(b"stmt", &mut p).unwrap();
+            wire::write_short_bytes(b"P", &mut p).unwrap();
+            // Bind metadata: no variables.
+            for value in [0x0001, 0, 0] {
+                wire::write_int(value, &mut p);
+            }
+            wire::write_string("ks", &mut p).unwrap();
+            wire::write_string("t", &mut p).unwrap();
+            wire::write_int(0x0001, &mut p);
+            wire::write_int(2, &mut p);
+            wire::write_string("ks", &mut p).unwrap();
+            wire::write_string("t", &mut p).unwrap();
+            for column in ["pk", "v"] {
+                wire::write_string(column, &mut p).unwrap();
+                wire::write_short(0x0009, &mut p);
+            }
+            p
+        };
+        let column_counts: Vec<_> = steps.iter().filter_map(|step| step.2).collect();
+        let step_count = steps.len();
+        let (connection, received, server) = open_trie_connection(Some(&["1"]), true, {
+            let mut steps = steps.into_iter().enumerate();
+            move |opcode, mut body| match opcode {
+                0x09 => (0x08, prepared.clone()),
+                0x0A => {
+                    let (step, (expected_id, response, _)) = steps.next().unwrap();
+                    wire::read_short_bytes(&mut body).unwrap();
+                    let id = wire::read_short_bytes(&mut body).unwrap();
+                    // Consistency, then the [int] flags.
+                    let skip_metadata = body[2 + 3] & 0x02 != 0;
+                    assert_eq!((id, skip_metadata), (expected_id, true), "EXECUTE {step}");
+                    response
+                }
+                opcode => panic!("unexpected opcode {opcode}"),
+            }
+        })
+        .await;
+        let statement = connection
+            .prepare(&Statement::new("SELECT * FROM ks.t"))
+            .await
+            .unwrap();
+        for columns in column_counts {
+            let response = connection
+                .execute_raw_with_consistency(&super::ExecuteArgs {
+                    prepared_statement: &statement,
+                    values: &SerializedValues::new(),
+                    consistency: crate::statement::Consistency::One,
+                    serial_consistency: None,
+                    page_size: None,
+                    paging_state: &crate::response::PagingState::start(),
+                    tablet_block_hint: 0,
+                })
+                .await
+                .unwrap();
+            let expected: Vec<_> = pks
+                .iter()
+                .map(|pk| [*pk, pk * 10, pk * 100][..columns].to_vec())
+                .collect();
+            assert_eq!(int_rows(response), expected);
+        }
+        let executes = received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.1 == 0x0A)
+            .count();
+        assert_eq!(executes, step_count);
+        server.abort();
+    }
+
+    const METADATA_CHANGED: i32 = 0x0008;
+    const NO_METADATA: i32 = 0x0004;
+
+    #[tokio::test]
+    async fn trie_rows_layout_is_cached_with_result_metadata() {
+        setup_tracing();
+        let pks = [1, 2, 3];
+        let trie_rows = |columns: &[&str], new_id: Option<&[u8]>| {
+            let flags = new_id.map_or(NO_METADATA, |_| METADATA_CHANGED);
+            (0x08, trie_rows_result(columns, flags, new_id, &pks))
+        };
+        let unprepared = {
+            let mut e = 0x2500_i32.to_be_bytes().to_vec();
+            wire::write_string("unprepared", &mut e).unwrap();
+            wire::write_short_bytes(b"stmt", &mut e).unwrap();
+            e
+        };
+        check_trie_format_executions(
+            vec![
+                // The metadata of TRIE_ROWS has another id than that of PREPARED.
+                (b"P", trie_rows(&["pk", "v"], Some(b"A")), Some(2)),
+                (b"A", trie_rows(&["pk", "v"], None), Some(2)),
+                // The column `w` was added to the table.
+                (b"A", trie_rows(&["pk", "v", "w"], Some(b"B")), Some(3)),
+                (b"B", trie_rows(&["pk", "v", "w"], None), Some(3)),
+                (b"B", (0x00, unprepared), None),
+                (b"P", trie_rows(&["pk", "v", "w"], Some(b"B")), Some(3)),
+                (b"B", trie_rows(&["pk", "v", "w"], None), Some(3)),
+            ],
+            &pks,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn rows_on_trie_format_connection_skip_metadata() {
+        setup_tracing();
+        // RESULT:Rows with the row (1, 10).
+        let rows: Vec<u8> = [2, NO_METADATA, 2, 1, 4, 1, 4, 10]
+            .into_iter()
+            .flat_map(i32::to_be_bytes)
+            .collect();
+        check_trie_format_executions(
+            vec![
+                (b"P", (0x08, rows.clone()), Some(2)),
+                (b"P", (0x08, rows), Some(2)),
+            ],
+            &[1],
+        )
+        .await;
     }
 }

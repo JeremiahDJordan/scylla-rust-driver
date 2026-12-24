@@ -618,7 +618,12 @@ impl PreparedStatement {
             (!updated_id) && current_metadata.col_count() == 0 && new_metadata.col_count() != 0;
 
         if updated_id || same_id_but_non_empty {
-            self.update_current_result_metadata(Arc::new(new_metadata.clone().into_owned()));
+            // The id of the metadata of TRIE_ROWS covers the layout, so they are cached together.
+            let trie_layout = rows.trie_rows().map(|trie| Arc::clone(trie.layout()));
+            let new_metadata = new_metadata.clone().into_owned();
+            self.update_current_result_metadata(Arc::new(
+                new_metadata.with_trie_layout(trie_layout),
+            ));
         }
     }
 
