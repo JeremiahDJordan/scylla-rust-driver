@@ -608,6 +608,10 @@ pub enum ResultMetadataAndRowsCountParseError {
     /// Received malformed rows count from the server.
     #[error("Malformed rows count: {0}")]
     RowsCountParseError(LowLevelDeserializationError),
+
+    /// Received a malformed `TRIE_ROWS` result.
+    #[error("Malformed TRIE_ROWS result: {0}")]
+    MalformedTrieRows(String),
 }
 
 /// An error type returned when deserialization

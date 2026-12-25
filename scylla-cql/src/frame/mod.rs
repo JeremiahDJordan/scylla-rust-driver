@@ -10,6 +10,7 @@
 
 pub use scylla_cql_core::frame::frame_errors;
 pub use scylla_cql_core::frame::protocol_features;
+pub use scylla_cql_core::frame::trie;
 pub mod request;
 pub mod response;
 pub mod segment;

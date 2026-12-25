@@ -3,11 +3,14 @@
 //! Those yield raw rows, whose deserialization is handled by
 //! the `row` module.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 
 use crate::frame::response::result::{
     DeserializedMetadataAndRawRows, ResultMetadata, ResultMetadataHolder,
 };
+use crate::frame::trie::TrieRowsStorage;
 
 use super::row::{BuiltinDeserializationErrorKind, ColumnIterator, mk_deser_err};
 use super::{DeserializationError, FrameSlice};
@@ -28,18 +31,20 @@ pub struct RawRowLendingIterator {
     remaining: usize,
     at: usize,
     raw_rows: Bytes,
+    trie_rows: Option<Arc<TrieRowsStorage>>,
 }
 
 impl RawRowLendingIterator {
     /// Creates a new `RawRowLendingIterator`, consuming given `RawRows`.
     #[inline]
     pub fn new(raw_rows: DeserializedMetadataAndRawRows) -> Self {
-        let (metadata, rows_count, raw_rows) = raw_rows.into_inner();
+        let (metadata, rows_count, raw_rows, trie_rows) = raw_rows.into_inner();
         Self {
             metadata,
             remaining: rows_count,
             at: 0,
             raw_rows,
+            trie_rows,
         }
     }
 
@@ -52,6 +57,15 @@ impl RawRowLendingIterator {
     #[expect(clippy::should_implement_trait)] // https://github.com/rust-lang/rust-clippy/issues/5004
     pub fn next(&mut self) -> Option<Result<ColumnIterator<'_, '_>, DeserializationError>> {
         self.remaining = self.remaining.checked_sub(1)?;
+
+        if let Some(rows) = &self.trie_rows {
+            let row = rows.row_count() - self.remaining - 1;
+            return Some(ColumnIterator::new_trie(
+                self.metadata.inner().col_specs(),
+                rows,
+                row,
+            ));
+        }
 
         // First create the slice encompassing the whole frame.
         let mut remaining_frame = FrameSlice::new(&self.raw_rows);

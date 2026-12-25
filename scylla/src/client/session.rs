@@ -251,6 +251,12 @@ pub struct SessionConfig {
     /// By default [`ProtocolVersionPolicy::V4`].
     pub protocol_version: ProtocolVersionPolicy,
 
+    /// Whether to opt into Cassandra CEP-57 `TRIE_FORMAT=1` (`TRIE_ROWS` results) on protocol v5+
+    /// connections.
+    ///
+    /// Disabled (`false`) by default.
+    pub trie_format_enabled: bool,
+
     /// Whether to set the nodelay TCP flag.
     pub tcp_nodelay: bool,
 
@@ -488,6 +494,7 @@ impl SessionConfig {
             shard_aware_local_port_range: ShardAwarePortRange::EPHEMERAL_PORT_RANGE,
             compression: None,
             protocol_version: ProtocolVersionPolicy::default(),
+            trie_format_enabled: false,
             tcp_nodelay: true,
             tcp_keepalive_interval: None,
             tcp_recv_buffer_size: None,
@@ -1505,6 +1512,7 @@ impl Session {
             shard_aware_local_port_range: config.shard_aware_local_port_range,
             compression: config.compression,
             protocol_version: config.protocol_version,
+            trie_format_enabled: config.trie_format_enabled,
             tcp_socket_options,
             timestamp_generator: config.timestamp_generator,
             tls_provider,

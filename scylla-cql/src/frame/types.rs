@@ -16,6 +16,7 @@ use std::str;
 use uuid::Uuid;
 
 // Re-export stable public types from scylla-cql-core.
+pub(crate) use scylla_cql_core::frame::types::unsigned_vint_decode;
 pub use scylla_cql_core::frame::types::{
     Consistency, NonSerialConsistencyError, RawValue, SerialConsistency, read_bytes_opt,
     read_consistency, read_int, read_int_length, read_short, read_short_bytes, read_short_length,

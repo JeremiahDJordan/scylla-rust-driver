@@ -289,7 +289,8 @@ pub(crate) fn unsigned_vint_encode(v: u64, buf: &mut impl BufMut) {
     buf.put_uint(v, number_of_bytes as usize)
 }
 
-pub(crate) fn unsigned_vint_decode(buf: &mut &[u8]) -> Result<u64, std::io::Error> {
+#[doc(hidden)] // Used by scylla-cql.
+pub fn unsigned_vint_decode(buf: &mut &[u8]) -> Result<u64, std::io::Error> {
     let first_byte = read_byte(buf)?;
     let extra_bytes = first_byte.leading_ones() as usize;
 

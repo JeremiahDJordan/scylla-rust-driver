@@ -17,6 +17,8 @@ pub const LWT_OPTIMIZATION_META_BIT_MASK_KEY: &str = "LWT_OPTIMIZATION_META_BIT_
 const TABLETS_ROUTING_V1_KEY: &str = "TABLETS_ROUTING_V1";
 const TABLETS_ROUTING_V2_KEY: &str = "TABLETS_ROUTING_V2_EXPERIMENTAL_V2";
 const SCYLLA_USE_METADATA_ID_KEY: &str = "SCYLLA_USE_METADATA_ID";
+const TRIE_FORMAT_KEY: &str = "TRIE_FORMAT";
+const TRIE_FORMAT_VERSION_1: &str = "1";
 
 /// Which protocol extensions are supported by the server.
 ///
@@ -59,6 +61,10 @@ pub struct ProtocolFeatures {
     /// Does the server supports sending metadata id (introduced in CQL v5) for CQL v4.
     pub scylla_metadata_id_supported: bool,
 
+    /// Whether the server supports Cassandra CEP-57 `TRIE_FORMAT=1` (`TRIE_ROWS` results).
+    /// Negotiated only on CQL v5+.
+    pub trie_format_enabled: bool,
+
     /// The protocol version the connection uses.
     pub protocol_version: ProtocolVersion,
 }
@@ -76,6 +82,7 @@ impl ProtocolFeatures {
             tablets_v1_supported: Self::check_tablets_routing_v1_support(supported),
             tablets_v2_supported: Self::check_tablets_routing_v2_support(supported),
             scylla_metadata_id_supported: Self::check_scylla_metadata_id_support(supported),
+            trie_format_enabled: Self::check_trie_format_support(supported),
             protocol_version: ProtocolVersion::V4,
         }
     }
@@ -107,6 +114,17 @@ impl ProtocolFeatures {
         supported.contains_key(SCYLLA_USE_METADATA_ID_KEY)
     }
 
+    fn check_trie_format_support(supported: &HashMap<String, Vec<String>>) -> bool {
+        supported
+            .get(TRIE_FORMAT_KEY)
+            .is_some_and(|vals| vals.iter().any(|v| v == TRIE_FORMAT_VERSION_1))
+    }
+
+    /// Whether `TRIE_FORMAT=1` was negotiated.
+    pub fn is_trie_format_enabled(&self) -> bool {
+        self.protocol_version >= ProtocolVersion::V5 && self.trie_format_enabled
+    }
+
     // Looks up a field which starts with `key=` and returns the rest
     fn get_cql_extension_field<'a>(vals: &'a [String], key: &str) -> Option<&'a str> {
         vals.iter()
@@ -134,6 +152,13 @@ impl ProtocolFeatures {
 
         if self.scylla_metadata_id_supported {
             options.insert(Cow::Borrowed(SCYLLA_USE_METADATA_ID_KEY), Cow::Borrowed(""));
+        }
+
+        if self.is_trie_format_enabled() {
+            options.insert(
+                Cow::Borrowed(TRIE_FORMAT_KEY),
+                Cow::Borrowed(TRIE_FORMAT_VERSION_1),
+            );
         }
     }
 
@@ -209,5 +234,18 @@ mod tests {
     fn negotiates_no_tablets_routing_when_unsupported() {
         let features = ProtocolFeatures::parse_from_supported(&supported(&[]));
         assert!(startup_keys(&features).is_empty());
+    }
+
+    #[test]
+    fn trie_format_not_sent_on_v4() {
+        let mut map = HashMap::new();
+        map.insert(
+            TRIE_FORMAT_KEY.to_string(),
+            vec![TRIE_FORMAT_VERSION_1.to_string()],
+        );
+        let mut features = ProtocolFeatures::parse_from_supported(&map);
+        features.protocol_version = ProtocolVersion::V4;
+        assert!(startup_keys(&features).is_empty());
+        assert!(!features.is_trie_format_enabled());
     }
 }

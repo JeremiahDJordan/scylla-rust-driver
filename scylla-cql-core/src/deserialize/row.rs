@@ -10,6 +10,7 @@ use thiserror::Error;
 use super::value::DeserializeValue;
 use super::{DeserializationError, FrameSlice, TypeCheckError, make_error_replace_rust_name};
 use crate::frame::response::result::{ColumnSpec, ColumnType};
+use crate::frame::trie::{TrieRow, TrieRowsStorage};
 use crate::value::{CqlValue, Row};
 
 /// Represents a raw, unparsed column value.
@@ -26,12 +27,19 @@ pub struct RawColumn<'frame, 'metadata> {
     pub slice: Option<FrameSlice<'frame>>,
 }
 
+/// Where the columns of a row are read from.
+#[derive(Clone, Debug)]
+enum RowSource<'frame> {
+    Serialized(FrameSlice<'frame>),
+    Trie(TrieRow<'frame>),
+}
+
 /// Iterates over columns of a single row.
 #[derive(Clone, Debug)]
 pub struct ColumnIterator<'frame, 'metadata> {
     index: std::ops::RangeFrom<usize>,
     specs: std::slice::Iter<'metadata, ColumnSpec<'metadata>>,
-    slice: FrameSlice<'frame>,
+    source: RowSource<'frame>,
 }
 
 impl<'frame, 'metadata> ColumnIterator<'frame, 'metadata> {
@@ -44,8 +52,27 @@ impl<'frame, 'metadata> ColumnIterator<'frame, 'metadata> {
         Self {
             index: 0usize..,
             specs: specs.iter(),
-            slice,
+            source: RowSource::Serialized(slice),
         }
+    }
+
+    /// Creates a new iterator over a single row of a `TRIE_ROWS` response.
+    ///
+    /// - `specs` - information about columns of the response,
+    /// - `rows` - the rows of the response,
+    /// - `row` - the index of the row, less than `rows.row_count()`.
+    #[inline]
+    pub fn new_trie(
+        specs: &'metadata [ColumnSpec<'metadata>],
+        rows: &'frame TrieRowsStorage,
+        row: usize,
+    ) -> Result<Self, DeserializationError> {
+        let row = rows.row(specs, row).map_err(DeserializationError::new)?;
+        Ok(Self {
+            index: 0usize..,
+            specs: specs.iter(),
+            source: RowSource::Trie(row),
+        })
     }
 
     /// Returns the remaining number of columns that this iterator is expected
@@ -74,8 +101,20 @@ impl<'frame, 'metadata> Iterator for ColumnIterator<'frame, 'metadata> {
             .index
             .next()
             .expect("RangeFrom<usize> iterator exhausted: this indicates usize overflow (more than usize::MAX columns), which should be impossible in practice");
+        let slice = match &mut self.source {
+            RowSource::Serialized(slice) => slice,
+            RowSource::Trie(row) => {
+                return Some(Ok(RawColumn {
+                    index: column_index,
+                    spec,
+                    slice: row
+                        .column(column_index)
+                        .map(|(buf, value)| FrameSlice::new_subslice(buf, value)),
+                }));
+            }
+        };
         Some(
-            self.slice
+            slice
                 .read_cql_bytes()
                 .map(|slice| RawColumn {
                     index: column_index,
